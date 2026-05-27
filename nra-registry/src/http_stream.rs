@@ -23,8 +23,12 @@ pub struct HttpRandomAccess {
 impl HttpRandomAccess {
     /// Create a new HTTP streamer.
     pub fn new(url: &str) -> Self {
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             url: url.to_string(),
         }
     }

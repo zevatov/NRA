@@ -4,7 +4,7 @@ use crate::checksum::calc_crc32;
 use crate::codec;
 use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::BetaManifest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -29,6 +29,10 @@ pub struct BetaReader {
     dictionary: Option<Vec<u8>>,
     /// Cached file IDs for zero-alloc access
     file_id_cache: Vec<String>,
+    prefetch_schedule: Vec<String>,
+    current_schedule_idx: usize,
+    prefetch_lookahead: usize,
+    prefetching_offsets: HashSet<u64>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -92,6 +96,10 @@ impl BetaReader {
             metrics: Metrics::new(),
             dictionary,
             file_id_cache,
+            prefetch_schedule: Vec::new(),
+            current_schedule_idx: 0,
+            prefetch_lookahead: 16,
+            prefetching_offsets: HashSet::new(),
         })
     }
 
@@ -119,6 +127,18 @@ impl BetaReader {
     /// Read and reconstruct a file from its chunk recipe.
     #[must_use = "The read data should be used"]
     pub fn read_file(&mut self, file_id: &str) -> io::Result<Vec<u8>> {
+        // Update current schedule index if the file_id is part of the schedule
+        if !self.prefetch_schedule.is_empty() {
+            if self.current_schedule_idx < self.prefetch_schedule.len()
+                && self.prefetch_schedule[self.current_schedule_idx] == file_id
+            {
+                self.current_schedule_idx += 1;
+            } else if let Some(pos) = self.prefetch_schedule.iter().position(|x| x == file_id) {
+                // If it's a random jump, align the schedule index to it
+                self.current_schedule_idx = pos + 1;
+            }
+        }
+
         let file_record = self
             .manifest
             .files
@@ -149,6 +169,99 @@ impl BetaReader {
         Ok(result)
     }
 
+    /// Given a list of upcoming file_ids, return unique block offsets to prefetch.
+    pub fn next_block_offsets(&self, upcoming_file_ids: &[&str], max_blocks: usize) -> Vec<u64> {
+        let mut offsets = Vec::new();
+        let mut seen = HashSet::new();
+        for file_id in upcoming_file_ids {
+            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+                for chunk_hash in &file_record.chunks {
+                    if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                        let offset = self.manifest.chunk_table[idx].offset;
+                        if seen.insert(offset) {
+                            offsets.push(offset);
+                        }
+                    }
+                }
+            }
+            if offsets.len() >= max_blocks {
+                break;
+            }
+        }
+        offsets.truncate(max_blocks);
+        offsets
+    }
+
+    /// Ensure a block at the given offset is loaded and decompressed in the cache.
+    pub fn ensure_block_loaded(&mut self, block_offset: u64) -> io::Result<()> {
+        if self.block_cache.contains_key(&block_offset) {
+            return Ok(());
+        }
+
+        // Find any chunk record that belongs to this block to get compressed_size and crc32.
+        let (compressed_size, expected_crc) = self
+            .manifest
+            .chunk_table
+            .iter()
+            .find(|c| c.offset == block_offset)
+            .map(|c| (c.compressed_size as usize, c.crc32))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No chunk found for block offset {}", block_offset),
+                )
+            })?;
+
+        // Fetch the whole block from memory map
+        let end_offset = block_offset as usize + compressed_size;
+        if end_offset > self.mmap.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Block read past end of file",
+            ));
+        }
+        let buf = &self.mmap[block_offset as usize..end_offset];
+
+        // Verify CRC32
+        let computed_crc = calc_crc32(buf);
+        if computed_crc != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CRC32 mismatch for block at offset {}: expected 0x{:08X}, got 0x{:08X}",
+                    block_offset, expected_crc, computed_crc
+                ),
+            ));
+        }
+
+        // Decrypt if necessary, otherwise use the raw mmap slice directly
+        let decompression_input: std::borrow::Cow<[u8]> = if self.manifest.summary.encrypted {
+            let key = self.decryption_key.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
+            })?;
+            std::borrow::Cow::Owned(crypto::decrypt_block(buf, &key)?)
+        } else {
+            std::borrow::Cow::Borrowed(buf)
+        };
+
+        let decompressed = codec::decompress(
+            &decompression_input,
+            self.dictionary.as_deref()
+        )?;
+
+        // Evict oldest block if cache is full
+        if self.block_cache.len() >= MAX_CACHED_BLOCKS
+            && let Some(oldest_offset) = self.block_cache_order.first().copied() {
+                self.block_cache.remove(&oldest_offset);
+                self.block_cache_order.remove(0);
+            }
+
+        self.block_cache_order.push(block_offset);
+        self.block_cache.insert(block_offset, decompressed);
+
+        Ok(())
+    }
+
     /// Read a single chunk by its hash, using block cache for solid blocks.
     fn read_chunk(&mut self, hash_hex: &str) -> io::Result<Vec<u8>> {
         let idx = *self
@@ -163,63 +276,14 @@ impl BetaReader {
 
         let record = &self.manifest.chunk_table[idx];
         let block_offset = record.offset;
-        let compressed_size = record.compressed_size as usize;
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
-        let expected_crc = record.crc32;
 
-        // Check if this block is already decompressed in cache
-        if !self.block_cache.contains_key(&block_offset) {
-            self.metrics.record_cache_miss();
-            
-            // Fetch the whole block from memory map
-            let end_offset = block_offset as usize + compressed_size;
-            if end_offset > self.mmap.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Block read past end of file",
-                ));
-            }
-            let buf = &self.mmap[block_offset as usize..end_offset];
-
-            // Verify CRC32
-            let computed_crc = calc_crc32(buf);
-            if computed_crc != expected_crc {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "CRC32 mismatch for block at offset {}: expected 0x{:08X}, got 0x{:08X}",
-                        block_offset, expected_crc, computed_crc
-                    ),
-                ));
-            }
-
-            // Decrypt if necessary, otherwise use the raw mmap slice directly
-            let decompression_input: std::borrow::Cow<[u8]> = if self.manifest.summary.encrypted {
-                let key = self.decryption_key.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
-                })?;
-                std::borrow::Cow::Owned(crypto::decrypt_block(buf, &key)?)
-            } else {
-                std::borrow::Cow::Borrowed(buf)
-            };
-
-            let decompressed = codec::decompress(
-                &decompression_input,
-                self.dictionary.as_deref()
-            )?;
-
-            // Evict oldest block if cache is full
-            if self.block_cache.len() >= MAX_CACHED_BLOCKS
-                && let Some(oldest_offset) = self.block_cache_order.first().copied() {
-                    self.block_cache.remove(&oldest_offset);
-                    self.block_cache_order.remove(0);
-                }
-
-            self.block_cache_order.push(block_offset);
-            self.block_cache.insert(block_offset, decompressed);
-        } else {
+        if self.block_cache.contains_key(&block_offset) {
             self.metrics.record_cache_hit();
+        } else {
+            self.metrics.record_cache_miss();
+            self.ensure_block_loaded(block_offset)?;
         }
 
         // Slice out this chunk from the decompressed block
@@ -236,6 +300,130 @@ impl BetaReader {
         self.metrics.record_chunk_read(original_size as u64);
 
         Ok(block_data[inner_offset..end].to_vec())
+    }
+
+    /// Prefetch blocks for upcoming file IDs.
+    pub fn prefetch_schedule(&mut self, upcoming_file_ids: &[&str]) {
+        let offsets = self.next_block_offsets(upcoming_file_ids, upcoming_file_ids.len());
+        for offset in offsets {
+            let _ = self.ensure_block_loaded(offset);
+        }
+    }
+
+    pub fn set_prefetch_schedule(&mut self, schedule: Vec<String>) {
+        self.prefetch_schedule = schedule;
+        self.current_schedule_idx = 0;
+        self.prefetching_offsets.clear();
+    }
+
+    pub fn set_prefetch_lookahead(&mut self, lookahead: usize) {
+        self.prefetch_lookahead = lookahead;
+    }
+
+    /// Returns the next block offset to prefetch, if any, within the lookahead window.
+    pub fn next_prefetch_offset(&mut self) -> Option<u64> {
+        let start = self.current_schedule_idx;
+        let end = std::cmp::min(start + self.prefetch_lookahead, self.prefetch_schedule.len());
+        
+        for idx in start..end {
+            let file_id = &self.prefetch_schedule[idx];
+            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+                for chunk_hash in &file_record.chunks {
+                    if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                        let offset = self.manifest.chunk_table[idx].offset;
+                        if !self.block_cache.contains_key(&offset) && !self.prefetching_offsets.contains(&offset) {
+                            self.prefetching_offsets.insert(offset);
+                            return Some(offset);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn cancel_prefetch(&mut self, offset: u64) {
+        self.prefetching_offsets.remove(&offset);
+    }
+
+    pub fn get_block_info_and_compressed_data(&self, block_offset: u64) -> io::Result<(Vec<u8>, u32, bool)> {
+        let (compressed_size, expected_crc) = self
+            .manifest
+            .chunk_table
+            .iter()
+            .find(|c| c.offset == block_offset)
+            .map(|c| (c.compressed_size as usize, c.crc32))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No chunk found for block offset {}", block_offset),
+                )
+            })?;
+
+        let end_offset = block_offset as usize + compressed_size;
+        if end_offset > self.mmap.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Block read past end of file",
+            ));
+        }
+        let buf = &self.mmap[block_offset as usize..end_offset];
+        Ok((buf.to_vec(), expected_crc, self.manifest.summary.encrypted))
+    }
+
+    pub fn get_decryption_key_and_dict(&self) -> (Option<[u8; 32]>, Option<Vec<u8>>) {
+        (self.decryption_key, self.dictionary.clone())
+    }
+
+    pub fn decompress_block_data(
+        compressed: &[u8],
+        expected_crc: u32,
+        encrypted: bool,
+        key: Option<[u8; 32]>,
+        dict: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        // Verify CRC32
+        let computed_crc = calc_crc32(compressed);
+        if computed_crc != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CRC32 mismatch for block: expected 0x{:08X}, got 0x{:08X}",
+                    expected_crc, computed_crc
+                ),
+            ));
+        }
+
+        // Decrypt if necessary
+        let decompression_input: std::borrow::Cow<[u8]> = if encrypted {
+            let k = key.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
+            })?;
+            std::borrow::Cow::Owned(crypto::decrypt_block(compressed, &k)?)
+        } else {
+            std::borrow::Cow::Borrowed(compressed)
+        };
+
+        let decompressed = codec::decompress(
+            &decompression_input,
+            dict
+        )?;
+
+        Ok(decompressed)
+    }
+
+    pub fn insert_prefetched_block(&mut self, offset: u64, decompressed: Vec<u8>) {
+        self.prefetching_offsets.remove(&offset);
+        
+        // Evict oldest block if cache is full
+        if self.block_cache.len() >= MAX_CACHED_BLOCKS
+            && let Some(oldest_offset) = self.block_cache_order.first().copied() {
+                self.block_cache.remove(&oldest_offset);
+                self.block_cache_order.remove(0);
+            }
+
+        self.block_cache_order.push(offset);
+        self.block_cache.insert(offset, decompressed);
     }
 }
 
@@ -403,4 +591,69 @@ mod tests {
         std::fs::remove_file(&dir).ok();
     }
 
+    #[test]
+    fn test_beta_large_manifest_zstd_compression() {
+        let dir = std::env::temp_dir().join("nra_beta_large_manifest_zstd.nra");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Beta Zstd Test");
+
+        // Add 100 files with long names to make manifest large enough for Zstd compression
+        for i in 0..100 {
+            let id = format!("this_is_a_very_long_file_path_for_testing_manifest_compression_beta_format_{:04}.bin", i);
+            writer.add_file(&id, format!("Data contents for block {}", i).as_bytes());
+        }
+
+        writer.save(&dir).unwrap();
+
+        // Read back and check that the magic bytes on disk (after the 32-byte header) are NRA\x02
+        let mut file = std::fs::File::open(&dir).unwrap();
+        let mut magic = [0u8; 4];
+        file.seek(std::io::SeekFrom::Start(32)).unwrap();
+        file.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"NRA\x02", "Large Beta manifest must be compressed using Zstd (NRA\\x02)");
+
+        // Verify with BetaReader
+        let mut reader = BetaReader::open(&dir).unwrap();
+        assert_eq!(reader.manifest().summary.total_files, 100);
+        for i in 0..100 {
+            let id = format!("this_is_a_very_long_file_path_for_testing_manifest_compression_beta_format_{:04}.bin", i);
+            let content = reader.read_file(&id).unwrap();
+            assert_eq!(content, format!("Data contents for block {}", i).as_bytes());
+        }
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_prefetch_schedule_local() {
+        let dir = std::env::temp_dir().join("nra_beta_prefetch_test.nra");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Beta Prefetch Test");
+
+        // Add 10 files
+        for i in 0..10 {
+            writer.add_file(&format!("file_{}.bin", i), format!("Content of file {}", i).as_bytes());
+        }
+        writer.save(&dir).unwrap();
+
+        let mut reader = BetaReader::open(&dir).unwrap();
+        
+        // Before prefetching, block cache should be empty
+        assert_eq!(reader.block_cache.len(), 0);
+
+        // Prefetch files 2, 5, 8
+        let upcoming = vec!["file_2.bin", "file_5.bin", "file_8.bin"];
+        reader.prefetch_schedule(&upcoming);
+
+        // After prefetching, some blocks should be in the cache
+        assert!(reader.block_cache.len() > 0, "Block cache should have prefetched blocks loaded");
+
+        // Verify we can read files normally (hits cache)
+        let content_2 = reader.read_file("file_2.bin").unwrap();
+        assert_eq!(content_2, b"Content of file 2");
+
+        std::fs::remove_file(&dir).ok();
+    }
 }

@@ -54,7 +54,7 @@ All tests use *real* data to avoid artificially inflating synthetic benchmarks:
 
 Below are the test results for all 8 approaches, visualized for clarity.
 
-![Storage Evolution](assets/storage_en.png)
+![Storage Evolution](assets/storage.png)
 
 > **Graph Analysis (Compression & Storage):**
 >
@@ -94,7 +94,7 @@ Below are the test results for all 8 approaches, visualized for clarity.
 
 ---
 
-![Latency Evolution](assets/latency_en.png)
+![Latency Evolution](assets/latency.png)
 
 > **Comment on "Network Latency" graph**: 
 > This graph highlights the main advantage of NRA's O(1) architecture in the cloud. When requesting **1 random file (Needle)** from a massive dataset (right columns), `WebDataset` completely fails (1.4+ seconds) because it must download and linearly unpack an entire `tar` shard over the network just for one image. Meanwhile, **NRA v4.5** makes a surgical HTTP Range request for the exact compressed chunk, achieving a fantastic **0.05 seconds** (50 ms), which is practically equivalent to the raw network ping to the server. 
@@ -136,7 +136,7 @@ NRA v4.5 solves the ultimate format dilemma. It is nearly as fast as raw S3 for 
 
 ## 4. Competitive Radar: All vs All
 
-![NRA Radar](assets/radar_en.png)
+![NRA Radar](assets/radar.png)
 
 > **Graph Analysis (Expanded Competitive Radar):**
 >
@@ -196,7 +196,7 @@ We simulated real training using PyTorch DataLoader, comparing `Samples / Second
 | **NRA v2 (Size)** | 1,860 | 175 | 25 | ✅ Yes (Slow) |
 | **NRA v4.5 (+Dict)** | **141,827** | **104,032** | **7,961** | ✅ **Yes (O(1))** |
 
-![PyTorch Throughput](assets/pytorch_throughput_en.png)
+![PyTorch Throughput](assets/pytorch_throughput.png)
 
 > **Graph Analysis (PyTorch Dataloader Speed):**
 > This graph illustrates the data feeding speed (FPS) to the GPU.
@@ -212,7 +212,7 @@ The table shows that `Tar` yields huge numbers. This happens because Tar is just
 However, for real-world neural network training, **Random Access is absolutely critical** (e.g., `shuffle=True` in DataLoader). Without random shuffling, a neural network will overfit to the file order and fail to converge. It is impossible to extract a random file from a classic `Tar` archive in $O(1)$ time.
 
 
-![Random Access Penalty](assets/random_access_en.png)
+![Random Access Penalty](assets/random_access_penalty.png)
 
 > **Graph Analysis (Random Access Penalty):**
 >
@@ -244,7 +244,7 @@ A common scenario: you downloaded a `tar.gz` dataset with 15,000 files and want 
 | **Classic (Competitors)** | Unpack `tar.gz` to SSD (**8.35 sec**) | Read from Raw Disk | ❌ Slow (Murders Disk I/O) |
 | **NRA v4.5 (Our Method)**| Direct convert to `.nra` (**0.71 sec**) | Read direct from NRA | ✅ **Instant (11x Faster)** |
 
-![End-to-End Migration](assets/end_to_end_migration_en.png)
+![End-to-End Migration](assets/end_to_end_migration.png)
 
 > **Graph Analysis (Cold Start and Migration):**
 > ML engineers frequently download archives (e.g., from HuggingFace) and spend hours unpacking them with `tar -xzf`.
@@ -277,7 +277,7 @@ The traditional approach requires: downloading 50 GB of `tar.gz` (hours of time 
 | **WebDataset** | 0 sec (Streaming) | 0 sec | ✅ **0.50 seconds** | ❌ **No (Local Buffer)** |
 | **NRA v4.5 Cloud Streaming** | 0 sec (Streaming) | 0 sec | ✅ **0.60 seconds** | ✅ **Yes (O(1))** |
 
-![Cloud Streaming Benchmark](assets/cloud_streaming_en.png)
+![Cloud Streaming Benchmark](assets/cloud_streaming.png)
 
 ### How it works architecturally?
 The miracle of "Instant Training" is based on three fundamental NRA design choices:
@@ -304,7 +304,7 @@ The library only downloads the lightweight Manifest (0.08 sec), and then fetches
 ### End-to-End Test: Real-time PyTorch Training
 To prove its efficiency, we conducted **real neural network training** (SimpleCNN) on a 5 GB dataset hosted on a local cloud storage emulator. We measured the Training Loss against the Wall-clock time.
 
-![End-to-End PyTorch Training Loss](assets/training_loss_time_en.png)
+![End-to-End PyTorch Training Loss](assets/training_loss_time.png)
 
 > **Analysis:** The red line (`Tar.gz`) demonstrates "dead time" — the neural network idles for the first **425 seconds** while a standard 100 Mbps connection downloads the 5GB archive from S3 and the CPU unpacks 101,000 files to the local SSD. The training loss remains unchanged. 
 > Simultaneously, the cyan line (`NRA v4.5`) starts dropping **immediately (in 0.60 seconds)**. The PyTorch Dataloader streams images one by one directly from the cloud using HTTP Range, and gradient descent begins with zero latency.

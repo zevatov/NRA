@@ -15,6 +15,7 @@ pub struct Metrics {
     pub blocks_decompressed: AtomicU64,
     pub files_read: AtomicU64,
     pub bytes_written: AtomicU64,
+    pub rtt_ms: AtomicU64,
 }
 
 impl Metrics {
@@ -27,6 +28,7 @@ impl Metrics {
             blocks_decompressed: AtomicU64::new(0),
             files_read: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
         }
     }
 
@@ -55,6 +57,27 @@ impl Metrics {
         self.bytes_written.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    pub fn record_rtt(&self, rtt: u64) {
+        let mut current = self.rtt_ms.load(Ordering::Relaxed);
+        loop {
+            let next = if current == 0 {
+                rtt
+            } else {
+                // EMA: 0.8 * current + 0.2 * new
+                (current * 8 + rtt * 2) / 10
+            };
+            match self.rtt_ms.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Take a snapshot of all counters for export (e.g., to Python dict or Prometheus).
     pub fn snapshot(&self) -> MetricsSnapshot {
         let hits = self.cache_hits.load(Ordering::Relaxed);
@@ -69,6 +92,7 @@ impl Metrics {
             blocks_decompressed: self.blocks_decompressed.load(Ordering::Relaxed),
             files_read: self.files_read.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
         }
     }
 }
@@ -90,6 +114,7 @@ pub struct MetricsSnapshot {
     pub blocks_decompressed: u64,
     pub files_read: u64,
     pub bytes_written: u64,
+    pub rtt_ms: u64,
 }
 
 #[cfg(test)]

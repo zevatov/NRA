@@ -1,0 +1,764 @@
+{
+    "wikitext": [
+        {
+            "config_name": "baseline",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 1.4433839321136475,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5704939365386963,
+            "pytorch_epoch_sec": 1.9145710468292236,
+            "pytorch_throughput_fps": 156.69306213359837
+        },
+        {
+            "config_name": "zstd_lv1",
+            "parameters": {
+                "zstd_level": 1,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.050332069396972656,
+            "archive_size_bytes": 261315,
+            "pytorch_cold_start_sec": 1.6462609767913818,
+            "pytorch_epoch_sec": 1.9679386615753174,
+            "pytorch_throughput_fps": 152.44377574240687
+        },
+        {
+            "config_name": "zstd_lv7",
+            "parameters": {
+                "zstd_level": 7,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.051544904708862305,
+            "archive_size_bytes": 233555,
+            "pytorch_cold_start_sec": 1.5615601539611816,
+            "pytorch_epoch_sec": 1.8924579620361328,
+            "pytorch_throughput_fps": 158.5239968433561
+        },
+        {
+            "config_name": "zstd_lv12",
+            "parameters": {
+                "zstd_level": 12,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06995725631713867,
+            "archive_size_bytes": 231261,
+            "pytorch_cold_start_sec": 1.542651891708374,
+            "pytorch_epoch_sec": 1.8949830532073975,
+            "pytorch_throughput_fps": 158.31276142139004
+        },
+        {
+            "config_name": "zstd_lv19",
+            "parameters": {
+                "zstd_level": 19,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.0868229866027832,
+            "archive_size_bytes": 229927,
+            "pytorch_cold_start_sec": 1.5530459880828857,
+            "pytorch_epoch_sec": 1.8789808750152588,
+            "pytorch_throughput_fps": 159.66101836856842
+        },
+        {
+            "config_name": "no_dict",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": false,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.02102804183959961,
+            "archive_size_bytes": 126832,
+            "pytorch_cold_start_sec": 1.5255379676818848,
+            "pytorch_epoch_sec": 1.8828628063201904,
+            "pytorch_throughput_fps": 159.33184244385328
+        },
+        {
+            "config_name": "no_bypass_cdc",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.053231000900268555,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5409259796142578,
+            "pytorch_epoch_sec": 1.874009132385254,
+            "pytorch_throughput_fps": 160.08459874374122
+        },
+        {
+            "config_name": "cdc_fine",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "1024",
+                "cdc_avg": "4096",
+                "cdc_max": "16384",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.050624847412109375,
+            "archive_size_bytes": 235783,
+            "pytorch_cold_start_sec": 1.5322771072387695,
+            "pytorch_epoch_sec": 1.8481521606445312,
+            "pytorch_throughput_fps": 162.32429687790258
+        },
+        {
+            "config_name": "cdc_coarse",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "8192",
+                "cdc_avg": "32768",
+                "cdc_max": "131072",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.05116987228393555,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5104730129241943,
+            "pytorch_epoch_sec": 1.894360065460205,
+            "pytorch_throughput_fps": 158.36482486613215
+        },
+        {
+            "config_name": "threads_1",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 1,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.05300092697143555,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.56318998336792,
+            "pytorch_epoch_sec": 1.8881289958953857,
+            "pytorch_throughput_fps": 158.88744924323058
+        },
+        {
+            "config_name": "threads_8",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 8,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.05107378959655762,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5302331447601318,
+            "pytorch_epoch_sec": 1.8429832458496094,
+            "pytorch_throughput_fps": 162.77955899794463
+        },
+        {
+            "config_name": "prefetch_0",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 0
+            },
+            "pack_time_sec": 0.04994487762451172,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.554091215133667,
+            "pytorch_epoch_sec": 1.8782401084899902,
+            "pytorch_throughput_fps": 159.72398770739954
+        },
+        {
+            "config_name": "prefetch_4",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 4
+            },
+            "pack_time_sec": 0.05092811584472656,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5598361492156982,
+            "pytorch_epoch_sec": 1.8830161094665527,
+            "pytorch_throughput_fps": 159.31887066276252
+        },
+        {
+            "config_name": "prefetch_32",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 32
+            },
+            "pack_time_sec": 0.05167889595031738,
+            "archive_size_bytes": 235479,
+            "pytorch_cold_start_sec": 1.5679049491882324,
+            "pytorch_epoch_sec": 1.8876829147338867,
+            "pytorch_throughput_fps": 158.92499617304216
+        }
+    ],
+    "pokemon": [
+        {
+            "config_name": "baseline",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.09896016120910645,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.589829921722412,
+            "pytorch_epoch_sec": 1.9727418422698975,
+            "pytorch_throughput_fps": 152.0726095893068
+        },
+        {
+            "config_name": "zstd_lv1",
+            "parameters": {
+                "zstd_level": 1,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.08655214309692383,
+            "archive_size_bytes": 62250393,
+            "pytorch_cold_start_sec": 1.5810339450836182,
+            "pytorch_epoch_sec": 1.9687581062316895,
+            "pytorch_throughput_fps": 152.3803249624284
+        },
+        {
+            "config_name": "zstd_lv7",
+            "parameters": {
+                "zstd_level": 7,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.11725711822509766,
+            "archive_size_bytes": 61885515,
+            "pytorch_cold_start_sec": 1.6386339664459229,
+            "pytorch_epoch_sec": 2.073730945587158,
+            "pytorch_throughput_fps": 144.6667903752855
+        },
+        {
+            "config_name": "zstd_lv12",
+            "parameters": {
+                "zstd_level": 12,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.2095811367034912,
+            "archive_size_bytes": 61861062,
+            "pytorch_cold_start_sec": 1.6732451915740967,
+            "pytorch_epoch_sec": 2.1045711040496826,
+            "pytorch_throughput_fps": 142.5468587983226
+        },
+        {
+            "config_name": "zstd_lv19",
+            "parameters": {
+                "zstd_level": 19,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 1.693345069885254,
+            "archive_size_bytes": 61158962,
+            "pytorch_cold_start_sec": 1.630859613418579,
+            "pytorch_epoch_sec": 2.044510841369629,
+            "pytorch_throughput_fps": 146.7343649784847
+        },
+        {
+            "config_name": "no_dict",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": false,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.09143877029418945,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.5419979095458984,
+            "pytorch_epoch_sec": 1.9308969974517822,
+            "pytorch_throughput_fps": 155.3682047234586
+        },
+        {
+            "config_name": "no_bypass_cdc",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.13736772537231445,
+            "archive_size_bytes": 63077330,
+            "pytorch_cold_start_sec": 1.5476279258728027,
+            "pytorch_epoch_sec": 1.9634780883789062,
+            "pytorch_throughput_fps": 152.79009313910248
+        },
+        {
+            "config_name": "cdc_fine",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "1024",
+                "cdc_avg": "4096",
+                "cdc_max": "16384",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.15764117240905762,
+            "archive_size_bytes": 63996053,
+            "pytorch_cold_start_sec": 1.5440149307250977,
+            "pytorch_epoch_sec": 1.9850549697875977,
+            "pytorch_throughput_fps": 151.12931609752863
+        },
+        {
+            "config_name": "cdc_coarse",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "8192",
+                "cdc_avg": "32768",
+                "cdc_max": "131072",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.1398448944091797,
+            "archive_size_bytes": 62273025,
+            "pytorch_cold_start_sec": 1.5622899532318115,
+            "pytorch_epoch_sec": 1.9624371528625488,
+            "pytorch_throughput_fps": 152.87113758644392
+        },
+        {
+            "config_name": "threads_1",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 1,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.19490790367126465,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.5644900798797607,
+            "pytorch_epoch_sec": 1.9622528553009033,
+            "pytorch_throughput_fps": 152.88549545975624
+        },
+        {
+            "config_name": "threads_8",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 8,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06568002700805664,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.5832183361053467,
+            "pytorch_epoch_sec": 1.9892070293426514,
+            "pytorch_throughput_fps": 150.81386480880136
+        },
+        {
+            "config_name": "prefetch_0",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 0
+            },
+            "pack_time_sec": 0.0853719711303711,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.588843822479248,
+            "pytorch_epoch_sec": 1.982666015625,
+            "pytorch_throughput_fps": 151.31141485038788
+        },
+        {
+            "config_name": "prefetch_4",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 4
+            },
+            "pack_time_sec": 0.08658003807067871,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.5846788883209229,
+            "pytorch_epoch_sec": 2.008563995361328,
+            "pytorch_throughput_fps": 149.36043894684664
+        },
+        {
+            "config_name": "prefetch_32",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 32
+            },
+            "pack_time_sec": 0.08894085884094238,
+            "archive_size_bytes": 62045517,
+            "pytorch_cold_start_sec": 1.5843701362609863,
+            "pytorch_epoch_sec": 2.009644031524658,
+            "pytorch_throughput_fps": 149.2801686736525
+        }
+    ],
+    "catsdogs": [
+        {
+            "config_name": "baseline",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.07035493850708008,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.5514302253723145,
+            "pytorch_epoch_sec": 1.8737552165985107,
+            "pytorch_throughput_fps": 80.05314604129558
+        },
+        {
+            "config_name": "zstd_lv1",
+            "parameters": {
+                "zstd_level": 1,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06564140319824219,
+            "archive_size_bytes": 3362245,
+            "pytorch_cold_start_sec": 1.5257000923156738,
+            "pytorch_epoch_sec": 1.8951141834259033,
+            "pytorch_throughput_fps": 79.15090357713257
+        },
+        {
+            "config_name": "zstd_lv7",
+            "parameters": {
+                "zstd_level": 7,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.0713050365447998,
+            "archive_size_bytes": 3224673,
+            "pytorch_cold_start_sec": 1.5595591068267822,
+            "pytorch_epoch_sec": 1.8970952033996582,
+            "pytorch_throughput_fps": 79.06825115112566
+        },
+        {
+            "config_name": "zstd_lv12",
+            "parameters": {
+                "zstd_level": 12,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.1196737289428711,
+            "archive_size_bytes": 3224137,
+            "pytorch_cold_start_sec": 1.5345458984375,
+            "pytorch_epoch_sec": 1.8714168071746826,
+            "pytorch_throughput_fps": 80.15317561802716
+        },
+        {
+            "config_name": "zstd_lv19",
+            "parameters": {
+                "zstd_level": 19,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.2561638355255127,
+            "archive_size_bytes": 3223610,
+            "pytorch_cold_start_sec": 1.6082677841186523,
+            "pytorch_epoch_sec": 1.94053316116333,
+            "pytorch_throughput_fps": 77.29834408502275
+        },
+        {
+            "config_name": "no_dict",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": false,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.027698040008544922,
+            "archive_size_bytes": 3192636,
+            "pytorch_cold_start_sec": 1.5162858963012695,
+            "pytorch_epoch_sec": 1.8984260559082031,
+            "pytorch_throughput_fps": 79.01282198122819
+        },
+        {
+            "config_name": "no_bypass_cdc",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06674599647521973,
+            "archive_size_bytes": 3274917,
+            "pytorch_cold_start_sec": 1.5399670600891113,
+            "pytorch_epoch_sec": 1.8714561462402344,
+            "pytorch_throughput_fps": 80.15149075298976
+        },
+        {
+            "config_name": "cdc_fine",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "1024",
+                "cdc_avg": "4096",
+                "cdc_max": "16384",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.07150697708129883,
+            "archive_size_bytes": 3323336,
+            "pytorch_cold_start_sec": 1.5487358570098877,
+            "pytorch_epoch_sec": 1.8830840587615967,
+            "pytorch_throughput_fps": 79.65656089651513
+        },
+        {
+            "config_name": "cdc_coarse",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": false,
+                "cdc_min": "8192",
+                "cdc_avg": "32768",
+                "cdc_max": "131072",
+                "threads": 4,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06653428077697754,
+            "archive_size_bytes": 3238275,
+            "pytorch_cold_start_sec": 1.508289098739624,
+            "pytorch_epoch_sec": 1.8812322616577148,
+            "pytorch_throughput_fps": 79.73497109167273
+        },
+        {
+            "config_name": "threads_1",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 1,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06782913208007812,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.5767228603363037,
+            "pytorch_epoch_sec": 1.9088258743286133,
+            "pytorch_throughput_fps": 78.58233797923508
+        },
+        {
+            "config_name": "threads_8",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 8,
+                "prefetch_depth": 16
+            },
+            "pack_time_sec": 0.06503582000732422,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.5501492023468018,
+            "pytorch_epoch_sec": 1.8917582035064697,
+            "pytorch_throughput_fps": 79.29131731632901
+        },
+        {
+            "config_name": "prefetch_0",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 0
+            },
+            "pack_time_sec": 0.06556010246276855,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.6181819438934326,
+            "pytorch_epoch_sec": 1.9441659450531006,
+            "pytorch_throughput_fps": 77.15390776269517
+        },
+        {
+            "config_name": "prefetch_4",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 4
+            },
+            "pack_time_sec": 0.06557607650756836,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.5799829959869385,
+            "pytorch_epoch_sec": 1.9162440299987793,
+            "pytorch_throughput_fps": 78.27813036948929
+        },
+        {
+            "config_name": "prefetch_32",
+            "parameters": {
+                "zstd_level": 3,
+                "use_dict": true,
+                "cdc_bypass": true,
+                "cdc_min": "2048",
+                "cdc_avg": "8192",
+                "cdc_max": "32768",
+                "threads": 4,
+                "prefetch_depth": 32
+            },
+            "pack_time_sec": 0.07158875465393066,
+            "archive_size_bytes": 3233981,
+            "pytorch_cold_start_sec": 1.5764589309692383,
+            "pytorch_epoch_sec": 1.916053056716919,
+            "pytorch_throughput_fps": 78.28593236192481
+        }
+    ]
+}

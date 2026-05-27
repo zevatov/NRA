@@ -1,11 +1,11 @@
 <div align="center">
   <h1>🧬 NRA — Neural Ready Archive</h1>
-  <h3>Train on 5 GB of data without downloading a single byte.</h3>
+  <h3>The streamable, deduplicated, and encrypted data format for the AI era.</h3>
 
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-1.0.3-brightgreen)](https://pypi.org/project/nra/1.0.3/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-1.5.0-brightgreen)](https://pypi.org/project/nra/1.5.0/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -24,7 +24,7 @@ image = archive.read_file("images/pizza/1001116.jpg")  # ⚡ Streamed in 150ms
 ```
 
 <div align="center">
-  <b>Think of it as <code>git</code> for datasets — but streamable, deduplicated, and encrypted.</b>
+  <b>Forget ZIP and Tar. Stream, deduplicate, and train directly from the cloud.</b>
 </div>
 
 <br/>
@@ -54,7 +54,7 @@ We ran a stress test on 60,000 small files (CIFAR-10) on Mac OS:
 NRA extracts 100% of your CPU's multi-core power (thanks to Rust Rayon) and glues files into 4MB Solid blocks, guaranteeing instant O(1) random access.
 
 <div align="center">
-  <img src="docs/assets/archiver_benchmark_en.gif" alt="Archiver Benchmark" width="800"/>
+  <img src="docs/assets/archiver_benchmark_en.png" alt="Archiver Benchmark" width="800"/>
 </div>
 
 ---
@@ -64,7 +64,7 @@ NRA extracts 100% of your CPU's multi-core power (thanks to Rust Rayon) and glue
 NRA v4.5 is the **only** format that scores maximum across **all** technical parameters — Cloud Streaming, Random Access, PyTorch Integration, Encryption, Deduplication, and Fault Tolerance.
 
 <div align="center">
-  <img src="docs/assets/radar_en.gif" alt="Competitive Radar" width="700"/>
+  <img src="docs/assets/radar_en.png" alt="Competitive Radar" width="700"/>
 </div>
 
 > **Read more:** [Full Technical Whitepaper](docs/nra_whitepaper.md) with 8 benchmark charts.
@@ -159,6 +159,38 @@ sequenceDiagram
     Note over Core: Zstd Decompression in RAM
     Core-->>PT: Returns raw bytes (Zero-Disk I/O)
     Note over PT: GPU instantly receives the tensor
+```
+
+---
+
+## 🧬 Reproducible Distributed Training (DeterministicSampler)
+
+In distributed ML training (DDP), it is critical that each GPU process receives a unique, non-overlapping subset of data (a shard), while the shuffling remains strictly reproducible across runs. 
+
+Traditional random number generators (e.g., Python `random` or `numpy.random`) can drift or cause synchronization issues between processes. NRA resolves this with the `DeterministicSampler`, a Rust-native generator powered by the **SplitMix64** algorithm.
+
+### Locality-Preserving Shuffle (`BlockWindow`)
+Standard global shuffling destroys spatial locality, forcing your dataset loader to fetch and decompress a new 4MB/64MB solid block for almost every single file. This causes severe I/O bottlenecks.
+
+NRA implements a hybrid approach: **Block-Window Shuffling**.
+1. Data is shuffled globally only within a configurable "window" of blocks (e.g., `window_size = 4`).
+2. Data inside each block is shuffled completely.
+3. This guarantees that your training pipeline reads blocks sequentially, caching them efficiently in memory, while maintaining sufficient randomness for SGD convergence.
+
+### PyTorch DDP Sharding Out-of-the-Box
+The PyTorch `NRAIterableDataset` automatically handles DDP rank-based partitioning and DataLoader multi-worker sharding:
+
+```python
+from nra_datasets import NRAIterableDataset
+from torch.utils.data import DataLoader
+
+# Automatically splits files among GPU ranks and CPU workers
+dataset = NRAIterableDataset(
+    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra",
+    shuffle_mode="block_window",
+    seed=42
+)
+loader = DataLoader(dataset, batch_size=32, num_workers=4)
 ```
 
 ---

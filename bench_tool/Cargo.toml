@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 flate2 = "1.1.9"
 nra-core = { version = "1.0.3", path = "../nra-core" }
-rand = "0.8"
+rand.workspace = true
 serde_json.workspace = true
 tar = "0.4.45"
 zip = "8.6.0"

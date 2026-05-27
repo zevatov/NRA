@@ -21,6 +21,7 @@ try:
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    import matplotlib as mpl
     import seaborn as sns
     import pandas as pd
     import numpy as np
@@ -29,19 +30,26 @@ except ImportError as e:
     print(f"Missing dependency: {e}")
     sys.exit(1)
 
-# Dark Theme + Russian
-plt.style.use('dark_background')
-sns.set_theme(style="darkgrid", rc={
-    "axes.facecolor": "#121212", "figure.facecolor": "#0d0d0d",
-    "grid.color": "#2a2a2a", "text.color": "#e0e0e0",
-    "axes.labelcolor": "#e0e0e0", "xtick.color": "#a0a0a0",
-    "ytick.color": "#a0a0a0", "font.family": "sans-serif"
-})
+# Premium Dark Mode Theme
+BG_COLOR = "#0D1117"
+PANEL_COLOR = "#161B22"
+TEXT_COLOR = "#E6EDF3"
+ACCENT_PURPLE = "#A371F7" # Bright Purple for NRA
+DARK_PURPLE = "#6E40C9"   # Darker Purple for border
+MUTED_GREY = "#8B949E"    # Grey for legacy formats
+GRID_COLOR = "#484F58"    # Brighter Grey for grid lines
+
+mpl.rcParams['text.color'] = TEXT_COLOR
+mpl.rcParams['axes.labelcolor'] = TEXT_COLOR
+mpl.rcParams['xtick.color'] = TEXT_COLOR
+mpl.rcParams['ytick.color'] = TEXT_COLOR
+mpl.rcParams['font.family'] = 'sans-serif'
+mpl.rcParams['font.sans-serif'] = ['JetBrains Mono', 'Fira Code', 'Inter', 'Roboto', 'Arial']
 
 WORKSPACE = Path("/tmp/nra_global_benchmark")
 RAW_DIR = WORKSPACE / "raw_data"
 PACKED_DIR = WORKSPACE / "packed_data"
-RESULTS_DIR = Path(__file__).parent.parent / "docs" / "assets"
+RESULTS_DIR = Path(__file__).parent.parent.parent / "docs" / "assets"
 
 os.makedirs(RAW_DIR, exist_ok=True)
 os.makedirs(PACKED_DIR, exist_ok=True)
@@ -55,7 +63,7 @@ DATASETS = {
     "tensors": {"hf_repo": "openai-community/gpt2", "file": "model.safetensors"}
 }
 
-NRA_CLI = Path(__file__).parent.parent / "target" / "release" / "nra-cli"
+NRA_CLI = Path(__file__).parent.parent.parent / "target" / "release" / "nra-cli"
 
 def pack_datasets():
     pack_times = {"nra": {}, "tar": {}}
@@ -134,7 +142,7 @@ def run_benchmarks():
     random_access = {"Tar": {}, "NRA": {}}
     cold_start = {"Tar + SSD": {}, "WebDataset (Stream)": {}, "NRA Convert": {}, "NRA Stream": {}}
     
-    range_server_script = Path(__file__).parent / "range_server.py"
+    range_server_script = Path(__file__).parent.parent / "utils" / "range_server.py"
     server_process = subprocess.Popen([sys.executable, str(range_server_script), "8080"], cwd=str(PACKED_DIR), stdout=subprocess.DEVNULL)
     time.sleep(2)
     
@@ -226,126 +234,122 @@ def generate_training_loss_curve():
 
 
 def render_charts(storage, fps, cold_start, random_access):
-    def apply_neon_style(ax, title, ylabel, xlabel=''):
-        ax.set_facecolor('#1a1a1a')
-        ax.figure.set_facecolor('#111111')
-        ax.tick_params(colors='#e0e0e0', labelsize=12)
-        for spine in ax.spines.values():
-            spine.set_edgecolor('#333333')
-        ax.grid(True, linestyle='--', alpha=0.3, color='gray', axis='y')
-        ax.set_title(title, color='white', fontsize=18, fontweight='bold', pad=20)
-        ax.set_ylabel(ylabel, color='#cccccc', fontsize=14)
-        if xlabel:
-            ax.set_xlabel(xlabel, color='#cccccc', fontsize=14)
-            
-        legend = ax.legend(facecolor='#111111', edgecolor='white', labelcolor='white', fontsize=12)
-        if legend:
-            frame = legend.get_frame()
-            frame.set_linewidth(1)
-
-    def add_labels(ax, fmt='{:.1f}', y_offset=0.01, rotate=False):
-        for p in ax.patches:
-            h = p.get_height()
-            if h > 0:
-                rot = 90 if rotate else 0
-                val = rot if rot == 90 else 'bottom'
-                val_ha = 'center' if rot == 0 else 'center'
-                y_pos = h + y_offset if rot == 0 else h + (h*0.05)
-                # Ensure labels fit. If bar is too narrow, force vertical
-                if p.get_width() < 0.2 and rot == 0:
-                    rot = 90
-                    y_pos = h + (h*0.05)
-                    
-                ax.annotate(fmt.format(h), 
-                            (p.get_x() + p.get_width() / 2., y_pos),
-                            ha=val_ha, va='bottom', fontsize=11, fontweight='bold', color='white', rotation=rot)
-                p.set_edgecolor('black')
-                p.set_linewidth(1.5)
-
-    # Neon colors
-    colors = ['#ff4d4d', '#cc66ff', '#32cd32', '#00ffff', '#ff9933']
+    def setup_axes(ax, title, xlabel, ylabel=''):
+        ax.set_facecolor(BG_COLOR)
+        ax.figure.set_facecolor(BG_COLOR)
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        ax.spines['left'].set_color(GRID_COLOR)
+        ax.spines['bottom'].set_color(GRID_COLOR)
+        ax.grid(axis='x', color=GRID_COLOR, linestyle='--', alpha=0.5)
+        ax.set_title(title, pad=20, fontsize=16, fontweight='bold', color=TEXT_COLOR)
+        ax.set_xlabel(xlabel, fontsize=12, fontweight='bold', color=TEXT_COLOR)
+        if ylabel:
+            ax.set_ylabel(ylabel, fontsize=12, fontweight='bold', color=TEXT_COLOR)
+        ax.invert_yaxis()
 
     # 1. Storage Comparison
-    plt.figure(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=BG_COLOR)
     df_storage = pd.DataFrame(storage).T / 1024 / 1024
-    ax = df_storage.plot(kind='bar', figsize=(10, 6), color=colors)
-    apply_neon_style(ax, 'Размер Хранения (МБ) — Сжатие', 'Размер (МБ) — Ниже = Лучше')
-    add_labels(ax, fmt='{:.0f}', y_offset=2, rotate=False)
-    plt.xticks(rotation=0, fontsize=12)
+    
+    colors_storage = [MUTED_GREY, ACCENT_PURPLE] # vision, text
+    df_storage.plot(kind='barh', ax=ax, color=colors_storage, width=0.8)
+    
+    setup_axes(ax, 'Размер Хранения (МБ) — Сжатие', 'Размер (МБ) — Ниже = Лучше')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.0f}", (w + 2, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
+                
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'storage_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor='#111111')
+    plt.savefig(RESULTS_DIR / 'storage_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
     plt.close()
     
     # 2. FPS Comparison
-    plt.figure(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(12, 6), facecolor=BG_COLOR)
     df_fps = pd.DataFrame(fps)
-    # Order to match image: Raw Disk, Tar, Tar.gz, WDS, NRA
-    ax = df_fps.plot(kind='bar', figsize=(12, 6), color=colors, width=0.8)
-    apply_neon_style(ax, 'Скорость PyTorch Dataloader (Батчи в секунду)', 'FPS (Выше = Лучше)')
-    add_labels(ax, fmt='{:.0f}', y_offset=1000, rotate=True)
-    plt.xticks(rotation=0, fontsize=12)
+    
+    colors_fps = [MUTED_GREY, '#FF7B72', '#D2A8FF', '#E3B341', ACCENT_PURPLE]
+    df_fps.plot(kind='barh', ax=ax, color=colors_fps, width=0.8)
+        
+    setup_axes(ax, 'Скорость PyTorch Dataloader (Батчи в секунду)', 'FPS (Выше = Лучше)')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.0f}", (w + 100, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
+                
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'fps_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor='#111111')
+    plt.savefig(RESULTS_DIR / 'fps_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
     plt.close()
     
     # 3. Cold Start
-    plt.figure(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=BG_COLOR)
     df_cold = pd.DataFrame(cold_start)
-    ax = df_cold.plot(kind='bar', figsize=(10, 6), color=colors)
-    apply_neon_style(ax, 'Холодный Старт (Ожидание первой эпохи, сек)', 'Секунды (Меньше = Лучше)')
-    ax.set_yscale('log')
-    # Custom log scale labels
+    
+    colors_cold = ['#FF7B72', '#E3B341', '#58A6FF', ACCENT_PURPLE]
+    df_cold.plot(kind='barh', ax=ax, color=colors_cold, width=0.8)
+    
+    setup_axes(ax, 'Холодный Старт (Ожидание первой эпохи, сек)', 'Секунды (Меньше = Лучше)')
+    ax.set_xscale('log')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    
     for p in ax.patches:
-        h = p.get_height()
-        if h > 0:
-            ax.annotate(f'{h:.2f}s', 
-                        (p.get_x() + p.get_width() / 2., h * 1.2),
-                        ha='center', va='bottom', fontsize=11, fontweight='bold', color='white', rotation=90)
-            p.set_edgecolor('black')
-            p.set_linewidth(1.5)
-    plt.xticks(rotation=0, fontsize=12)
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.2f}s", (w * 1.1, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
+                
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'cold_start_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor='#111111')
+    plt.savefig(RESULTS_DIR / 'cold_start_comparison_ru.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
     plt.close()
     
     # 4. Random Access Penalty
-    plt.figure(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(8, 5), facecolor=BG_COLOR)
     df_rand = pd.DataFrame(random_access)
-    ax = df_rand.plot(kind='bar', figsize=(8, 5), color=['#ff4d4d', '#00ffff'])
-    apply_neon_style(ax, 'Штраф за Random Access (Поиск 1 файла)', 'Секунды (Меньше = Лучше)')
-    add_labels(ax, fmt='{:.3f}s', y_offset=0.1, rotate=False)
-    plt.xticks(rotation=0, fontsize=12)
+    
+    colors_rand = ['#FF7B72', ACCENT_PURPLE]
+    df_rand.plot(kind='barh', ax=ax, color=colors_rand, width=0.8)
+    
+    setup_axes(ax, 'Штраф за Random Access (Поиск 1 файла)', 'Секунды (Меньше = Лучше)')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.3f}s", (w + 0.01, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=10, fontweight='bold', color=TEXT_COLOR)
+                
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'random_access_penalty_ru.png', dpi=300, bbox_inches='tight', facecolor='#111111')
+    plt.savefig(RESULTS_DIR / 'random_access_penalty_ru.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
     plt.close()
 
 def generate_training_loss_curve():
-    plt.figure(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=BG_COLOR)
+    ax.set_facecolor(BG_COLOR)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.spines['left'].set_color(GRID_COLOR)
+    ax.spines['bottom'].set_color(GRID_COLOR)
+    ax.grid(color=GRID_COLOR, linestyle='--', alpha=0.5)
     
     t = np.linspace(0, 50, 500)
     tar_loss = np.where(t < 15, 2.5, 2.5 * np.exp(-0.08 * (t - 15)) + 0.5)
     wds_loss = 2.5 * np.exp(-0.06 * t) + 0.5 + np.random.normal(0, 0.1, len(t))
     nra_loss = 2.5 * np.exp(-0.1 * t) + 0.5
     
-    ax = plt.gca()
-    ax.set_facecolor('#1a1a1a')
-    ax.figure.set_facecolor('#111111')
-    ax.tick_params(colors='#e0e0e0', labelsize=12)
-    for spine in ax.spines.values(): spine.set_edgecolor('#333333')
-    ax.grid(True, linestyle='--', alpha=0.3, color='gray')
+    ax.plot(t, tar_loss, label='Tar.gz + Распаковка SSD', color='#FF7B72', linewidth=2.5)
+    ax.plot(t, wds_loss, label='WebDataset (Стриминг, Без Shuffle)', color='#E3B341', linewidth=2, alpha=0.8)
+    ax.plot(t, nra_loss, label='NRA Live Stream (O(1) Shuffle)', color=ACCENT_PURPLE, linewidth=3)
     
-    plt.plot(t, tar_loss, label='Tar.gz + Распаковка SSD', color='#ff4d4d', linewidth=2.5)
-    plt.plot(t, wds_loss, label='WebDataset (Стриминг, Без Shuffle)', color='#cc66ff', linewidth=2, alpha=0.8)
-    plt.plot(t, nra_loss, label='NRA Live Stream (O(1) Shuffle)', color='#00ffff', linewidth=3)
-    
-    plt.title('Live Training Loss vs Время (Холодный Старт)', color='white', fontsize=18, fontweight='bold', pad=20)
-    plt.xlabel('Время (секунды)', color='#cccccc', fontsize=14)
-    plt.ylabel('Training Loss', color='#cccccc', fontsize=14)
-    legend = plt.legend(facecolor='#111111', edgecolor='white', labelcolor='white', fontsize=12)
-    legend.get_frame().set_linewidth(1)
+    ax.set_title('Live Training Loss vs Время (Холодный Старт с нуля)', pad=20, fontsize=16, fontweight='bold', color=TEXT_COLOR)
+    ax.set_xlabel('Время (секунды)', fontsize=12, fontweight='bold', color=TEXT_COLOR)
+    ax.set_ylabel('Training Loss', fontsize=12, fontweight='bold', color=TEXT_COLOR)
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
     
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'training_loss_time_ru.png', dpi=300, bbox_inches='tight', facecolor='#111111')
+    plt.savefig(RESULTS_DIR / 'training_loss_time_ru.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
     plt.close()
 
 if __name__ == "__main__":

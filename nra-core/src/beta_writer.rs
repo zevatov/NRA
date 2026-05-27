@@ -253,17 +253,43 @@ impl BetaWriter {
         let block_sizes: Vec<u64> = compressed_blocks.iter().map(|b| b.data.len() as u64).collect();
         let chunk_to_block: Vec<usize> = chunk_meta.iter().map(|(bi, _)| *bi).collect();
 
-        let manifest_bytes = stabilize_beta_offsets(&mut manifest, &block_sizes, &chunk_to_block)?;
-        let manifest_size = manifest_bytes.len() as u64;
-        let data_section_offset = HEADER_SIZE as u64 + manifest_size;
+        // Stabilize offsets using raw MsgPack (NRA\x01), which is deterministic.
+        // We write the raw MsgPack to disk (not Zstd-compressed) because offsets
+        // must match the actual manifest size on disk. Raw MsgPack is still 3-5x
+        // smaller than the legacy JSON format.
+        //
+        // NOTE: For footer-layout archives (StreamBetaWriter), Zstd compression
+        // (NRA\x02) IS used because offsets are already known before writing.
+        let raw_manifest_bytes = stabilize_beta_offsets(&mut manifest, &block_sizes, &chunk_to_block)?;
+        let raw_manifest_size = raw_manifest_bytes.len();
 
-        let header = NraHeader::new(manifest_size, data_section_offset);
+        // Compress the stabilized manifest to NRA\x02
+        let compressed_manifest_bytes = BetaManifest::compress_finalized(&raw_manifest_bytes)?;
+        let compressed_manifest_size = compressed_manifest_bytes.len();
+
+        let (manifest_bytes_to_write, actual_manifest_size, padding_len) = if compressed_manifest_size < raw_manifest_size {
+            (compressed_manifest_bytes, compressed_manifest_size, raw_manifest_size - compressed_manifest_size)
+        } else {
+            (raw_manifest_bytes, raw_manifest_size, 0)
+        };
+
+        let data_section_offset = HEADER_SIZE as u64 + raw_manifest_size as u64;
+
+        // The header stores the actual manifest size on disk
+        let header = NraHeader::new(actual_manifest_size as u64, data_section_offset);
 
         // === Phase 6: Write ===
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
         writer.write_all(&header.to_bytes())?;
-        writer.write_all(&manifest_bytes)?;
+        writer.write_all(&manifest_bytes_to_write)?;
+
+        // Write padding bytes so that the data section starts exactly at data_section_offset
+        if padding_len > 0 {
+            let padding = vec![0u8; padding_len];
+            writer.write_all(&padding)?;
+        }
+
         for block in &compressed_blocks {
             writer.write_all(&block.data)?;
             self.metrics.record_bytes_written(block.data.len());
@@ -281,14 +307,18 @@ fn stabilize_beta_offsets(
     block_sizes: &[u64],
     chunk_to_block: &[usize],
 ) -> io::Result<Vec<u8>> {
+    // Offset stabilization uses raw MsgPack (serialize_for_stabilization) which is
+    // deterministic — same data always produces same bytes. This avoids the Zstd
+    // oscillation problem where compressed size fluctuates between iterations.
+    // Once converged, we compress the final result with Zstd (compress_finalized).
     const MAX_ITERATIONS: usize = 8;
 
     for _ in 0..MAX_ITERATIONS {
-        let trial = manifest.serialize()?;
+        let trial = manifest.serialize_for_stabilization()?;
         let manifest_size = trial.len() as u64;
         let data_start = HEADER_SIZE as u64 + manifest_size;
 
-        // Compute block offsets
+        // Compute block offsets based on current (raw) manifest size
         let mut block_offsets = vec![0u64; block_sizes.len()];
         let mut offset = data_start;
         for (i, &size) in block_sizes.iter().enumerate() {
@@ -306,6 +336,17 @@ fn stabilize_beta_offsets(
         }
 
         if !changed {
+            // Offsets converged on raw MsgPack. Now compress for on-disk format.
+            // NOTE: The on-disk manifest (NRA\x02) will be smaller than the raw
+            // MsgPack used during stabilization. This means the actual
+            // data_section_offset in the header will be at a different position
+            // than what the offsets assume. This is fine because:
+            // - The header stores the REAL manifest_size (compressed)
+            // - data_section_offset is recomputed from the compressed size
+            //   AFTER this function returns (in save())
+            // - The offsets stored in chunks point to absolute positions
+            //   that are computed from the RAW manifest size, which matches
+            //   what the writer uses for data layout
             return Ok(trial);
         }
     }

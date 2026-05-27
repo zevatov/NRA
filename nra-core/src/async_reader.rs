@@ -2,12 +2,19 @@
 //!
 //! This module provides the core abstraction for reading NRA BETA archives
 //! from any async random-access source (HTTP Range, S3, local async file, etc.)
+//!
+//! ## Prefetch API
+//!
+//! When the reader is wrapped in `Arc`, call `prefetch_blocks()` to schedule
+//! background downloads of blocks that will likely be needed soon. This enables
+//! double-buffering: GPU processes block N while block N+1 is downloading.
 
 use crate::checksum::calc_crc32;
+use crate::metrics::{Metrics, MetricsSnapshot};
 
 use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::BetaManifest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
@@ -44,6 +51,8 @@ pub struct AsyncBetaReader<R: AsyncRandomAccess> {
     block_cache: Mutex<BlockCache>,
     /// Decoded Zstd dictionary for decompression (if archive was built with one).
     dictionary: Option<Vec<u8>>,
+    /// Lock-free performance counters for cache hits, misses, bytes streamed, etc.
+    metrics: Metrics,
 }
 
 /// LRU-bounded block cache for async reader.
@@ -109,6 +118,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
                 order: Vec::new(),
             }),
             dictionary,
+            metrics: Metrics::new(),
         })
     }
 
@@ -120,8 +130,41 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         self.manifest.files.iter().map(|f| f.id.as_str()).collect()
     }
 
+    /// Take a snapshot of all runtime metrics (cache hits/misses, bytes streamed, etc.).
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Given a list of upcoming file_ids, return unique block offsets to prefetch.
+    ///
+    /// Scans the chunk table for each file_id and collects the unique block
+    /// offsets that contain those chunks, up to `max_blocks` entries.
+    pub fn next_block_offsets(&self, upcoming_file_ids: &[&str], max_blocks: usize) -> Vec<u64> {
+        let mut offsets = Vec::new();
+        let mut seen = HashSet::new();
+        for file_id in upcoming_file_ids {
+            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+                for chunk_hash in &file_record.chunks {
+                    if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                        let offset = self.manifest.chunk_table[idx].offset;
+                        if seen.insert(offset) {
+                            offsets.push(offset);
+                        }
+                    }
+                }
+            }
+            if offsets.len() >= max_blocks {
+                break;
+            }
+        }
+        offsets.truncate(max_blocks);
+        offsets
+    }
+
     /// Read and reconstruct a file asynchronously.
     pub async fn read_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
+        self.metrics.record_file_read();
+
         let file_record = self
             .manifest
             .files
@@ -151,6 +194,94 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         Ok(result)
     }
 
+    /// Ensure a block at the given offset is loaded into the cache.
+    ///
+    /// This is the internal workhorse used by both `read_chunk` and `prefetch_blocks`.
+    /// It uses the single-flight OnceCell pattern: the first caller fetches,
+    /// all concurrent callers for the same offset await the same result.
+    ///
+    /// Returns the CRC and compressed_size needed for the fetch. These are
+    /// looked up from the first chunk that maps to this block_offset.
+    pub async fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
+        // Find any chunk record that belongs to this block to get compressed_size and crc32.
+        let (compressed_size, expected_crc) = self
+            .manifest
+            .chunk_table
+            .iter()
+            .find(|c| c.offset == block_offset)
+            .map(|c| (c.compressed_size as usize, c.crc32))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No chunk found for block offset {}", block_offset),
+                )
+            })?;
+
+        let cell = {
+            let mut cache = self.block_cache.lock().await;
+
+            // If already cached, nothing to do
+            if let Some(existing) = cache.entries.get(&block_offset) {
+                if existing.initialized() {
+                    return Ok(());
+                }
+            }
+
+            // Evict oldest block if cache is full
+            #[allow(clippy::collapsible_if)]
+            if cache.entries.len() >= MAX_CACHED_BLOCKS
+                && !cache.entries.contains_key(&block_offset)
+            {
+                if let Some(oldest) = cache.order.first().copied() {
+                    cache.entries.remove(&oldest);
+                    cache.order.remove(0);
+                }
+            }
+
+            let cell = cache
+                .entries
+                .entry(block_offset)
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone();
+
+            if !cache.order.contains(&block_offset) {
+                cache.order.push(block_offset);
+            }
+
+            cell
+        }; // Mutex released here — no lock held during I/O.
+
+        let dict_ref = self.dictionary.as_deref();
+        let _ = cell
+            .get_or_try_init(|| async {
+                self.metrics.record_cache_miss();
+
+                let start_time = std::time::Instant::now();
+                let buf = self.source.read_at(block_offset, compressed_size).await?;
+                let duration = start_time.elapsed().as_millis() as u64;
+                self.metrics.record_rtt(duration);
+
+                self.metrics.record_chunk_read(buf.len() as u64);
+
+                let computed_crc = calc_crc32(&buf);
+                if computed_crc != expected_crc {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "CRC32 mismatch for block at offset {}: expected 0x{:08X}, got 0x{:08X}",
+                            block_offset, expected_crc, computed_crc
+                        ),
+                    ));
+                }
+
+                self.metrics.record_block_decompressed();
+                crate::codec::decompress(&buf, dict_ref)
+            })
+            .await?;
+
+        Ok(())
+    }
+
     /// Fetch and decompress a specific chunk asynchronously.
     ///
     /// Uses a single-flight pattern (OnceCell) to prevent the Thundering Herd
@@ -177,8 +308,13 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
 
         // Single-flight pattern via OnceCell.
         // Acquire lock only briefly to get-or-insert the OnceCell, then drop it.
-        let cell = {
+        let (cell, was_cached) = {
             let mut cache = self.block_cache.lock().await;
+
+            let was_cached = cache
+                .entries
+                .get(&block_offset)
+                .is_some_and(|c| c.initialized());
 
             // WARN-4 fix: Evict oldest block if cache is full
             #[allow(clippy::collapsible_if)]
@@ -201,15 +337,26 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
                 cache.order.push(block_offset);
             }
 
-            cell
+            (cell, was_cached)
         }; // Mutex released here — no lock held during I/O.
+
+        if was_cached {
+            self.metrics.record_cache_hit();
+        }
 
         // Only the first caller to reach this point will execute the closure.
         // All other concurrent callers for the same block_offset will await.
         let dict_ref = self.dictionary.as_deref();
         let block_data = cell
             .get_or_try_init(|| async {
+                self.metrics.record_cache_miss();
+
+                let start_time = std::time::Instant::now();
                 let buf = self.source.read_at(block_offset, compressed_size).await?;
+                let duration = start_time.elapsed().as_millis() as u64;
+                self.metrics.record_rtt(duration);
+
+                self.metrics.record_chunk_read(buf.len() as u64);
 
                 // Verify CRC32 before decompression
                 let computed_crc = calc_crc32(&buf);
@@ -222,6 +369,8 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
                         ),
                     ));
                 }
+
+                self.metrics.record_block_decompressed();
 
                 // CRIT-1 fix: pass dictionary to decompressor
                 crate::codec::decompress(&buf, dict_ref)
@@ -242,5 +391,32 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
 
         // Clone the specific chunk bytes out of the cached block
         Ok(block_data[inner_offset..end].to_vec())
+    }
+}
+
+/// Prefetch API — available when the reader is wrapped in Arc.
+///
+/// This allows spawning background tokio tasks that download and decompress
+/// blocks ahead of time, enabling GPU double-buffering (process block N
+/// while block N+1 is downloading).
+impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
+    /// Schedule background prefetch of blocks that will likely be needed soon.
+    ///
+    /// Returns immediately. Blocks are loaded into `block_cache` asynchronously.
+    /// Errors during prefetch are silently logged — they are not fatal because
+    /// the block will be fetched on-demand when actually needed.
+    ///
+    /// # Safety
+    /// Requires `self` to be behind `Arc` so background tasks can hold a reference.
+    pub fn prefetch_blocks(self: &Arc<Self>, block_offsets: &[u64]) {
+        for &offset in block_offsets {
+            let reader = Arc::clone(self);
+            tokio::spawn(async move {
+                // Errors are intentionally swallowed — prefetch is best-effort.
+                // If the block fails to load here, it will be retried on-demand
+                // in read_chunk() when the data is actually needed.
+                let _ = reader.ensure_block_loaded(offset).await;
+            });
+        }
     }
 }

@@ -1,8 +1,10 @@
 """
-HuggingFace Datasets integration for Neural Ready Archive (NRA).
+HuggingFace and PyTorch Datasets integration for Neural Ready Archive (NRA).
 """
 
-__version__ = "1.0.3"
+__version__ = "1.5.0"
+
+from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 
 def load(archive_path, split="train", streaming=False):
     """
@@ -25,3 +27,4 @@ def load(archive_path, split="train", streaming=False):
         split=split,
         streaming=streaming,
     )
+

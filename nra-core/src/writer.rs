@@ -156,12 +156,24 @@ impl NraWriter {
     pub fn save<P: AsRef<Path>>(mut self, path: P) -> io::Result<()> {
         self.flush_chunk()?;
 
-        // Iterative offset stabilization (converges in 1-2 iterations for JSON)
-        let manifest_bytes = self.stabilize_offsets()?;
-        let manifest_size = manifest_bytes.len() as u64;
-        let data_section_offset = HEADER_SIZE as u64 + manifest_size;
+        // Iterative offset stabilization using raw MsgPack (NRA\x01)
+        let raw_manifest_bytes = self.stabilize_offsets()?;
+        let raw_manifest_size = raw_manifest_bytes.len();
 
-        let header = NraHeader::new(manifest_size, data_section_offset);
+        // Compress the stabilized manifest to NRA\x02
+        let compressed_manifest_bytes = Manifest::compress_finalized(&raw_manifest_bytes)?;
+        let compressed_manifest_size = compressed_manifest_bytes.len();
+
+        let (manifest_bytes_to_write, actual_manifest_size, padding_len) = if compressed_manifest_size < raw_manifest_size {
+            (compressed_manifest_bytes, compressed_manifest_size, raw_manifest_size - compressed_manifest_size)
+        } else {
+            (raw_manifest_bytes, raw_manifest_size, 0)
+        };
+
+        let data_section_offset = HEADER_SIZE as u64 + raw_manifest_size as u64;
+
+        // The header stores the actual manifest size on disk
+        let header = NraHeader::new(actual_manifest_size as u64, data_section_offset);
         let header_bytes = header.to_bytes();
 
         let file = File::create(path)?;
@@ -172,9 +184,16 @@ impl NraWriter {
         writer.write_all(&header_bytes)?;
         hasher.update(header_bytes);
 
-        // 2. Manifest
-        writer.write_all(&manifest_bytes)?;
-        hasher.update(&manifest_bytes);
+        // 2. Manifest (Compressed or Raw MsgPack)
+        writer.write_all(&manifest_bytes_to_write)?;
+        hasher.update(&manifest_bytes_to_write);
+
+        // Padding (if compressed manifest is smaller than raw MsgPack size used for offsets)
+        if padding_len > 0 {
+            let padding = vec![0u8; padding_len];
+            writer.write_all(&padding)?;
+            hasher.update(&padding);
+        }
 
         // 3. Data blocks
         for block in &self.blocks {
@@ -182,9 +201,9 @@ impl NraWriter {
             hasher.update(block);
         }
 
-        // 4. Footer: SHA-256(header+manifest+data) + manifest_crc32 + magic
+        // 4. Footer: SHA-256(header+manifest+padding+data) + manifest_crc32 + magic
         let archive_hash = hasher.finalize();
-        let manifest_crc32 = calc_crc32(&manifest_bytes);
+        let manifest_crc32 = calc_crc32(&manifest_bytes_to_write);
 
         writer.write_all(&archive_hash)?;
         writer.write_all(&manifest_crc32.to_le_bytes())?;
@@ -195,13 +214,12 @@ impl NraWriter {
     }
 
     /// Iteratively serialize the manifest until the byte size stabilizes.
-    /// This is needed because offset values change the JSON size,
-    /// which in turn changes the offsets. Converges in 1-2 rounds.
+    /// Uses raw MsgPack (deterministic) for convergence, writes NRA\x01 to disk.
     fn stabilize_offsets(&mut self) -> io::Result<Vec<u8>> {
         const MAX_ITERATIONS: usize = 8;
 
         for _ in 0..MAX_ITERATIONS {
-            let trial = self.manifest.serialize()?;
+            let trial = self.manifest.serialize_for_stabilization()?;
             let manifest_size = trial.len() as u64;
             let data_start = HEADER_SIZE as u64 + manifest_size;
 
@@ -234,6 +252,7 @@ impl NraWriter {
 mod tests {
     use super::*;
     use crate::reader::NraReader;
+    use std::io::{Read, Seek};
 
     #[test]
     fn write_and_read_roundtrip() {
@@ -293,6 +312,41 @@ mod tests {
             b"Second file data goes here"
         );
         assert_eq!(&reader.read_file("file3.txt").unwrap(), b"Third one");
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_large_manifest_zstd_compression() {
+        let dir = std::env::temp_dir().join("nra_test_large_manifest_zstd.nra");
+
+        let mut writer = NraWriter::new();
+        writer.set_mode(OptimizationMode::Size);
+        writer.set_name("Test Zstd Compress");
+
+        // Add 100 files with unique names to make manifest large enough for Zstd compression
+        for i in 0..100 {
+            let id = format!("this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt", i);
+            writer.add_file(&id, format!("Content of file {}", i).as_bytes()).unwrap();
+        }
+
+        writer.save(&dir).unwrap();
+
+        // Read back and check that the magic bytes on disk (after the 32-byte header) are NRA\x02
+        let mut file = std::fs::File::open(&dir).unwrap();
+        let mut magic = [0u8; 4];
+        file.seek(std::io::SeekFrom::Start(32)).unwrap();
+        file.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"NRA\x02", "Large manifest must be compressed using Zstd (NRA\\x02)");
+
+        // Read and verify with NraReader
+        let mut reader = NraReader::open(&dir).unwrap();
+        assert_eq!(reader.manifest().summary.total_files, 100);
+        for i in 0..100 {
+            let id = format!("this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt", i);
+            let content = reader.read_file(&id).unwrap();
+            assert_eq!(content, format!("Content of file {}", i).as_bytes());
+        }
 
         std::fs::remove_file(&dir).ok();
     }

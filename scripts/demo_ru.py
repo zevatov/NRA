@@ -4,10 +4,10 @@ import sys, time
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
-GREEN = "\033[32m"
-CYAN = "\033[36m"
-YELLOW = "\033[33m"
-MAGENTA = "\033[35m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+YELLOW = "\033[93m"
+MAGENTA = "\033[95m"
 RESET = "\033[0m"
 
 def typ(text, delay=0.01):

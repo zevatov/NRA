@@ -1,0 +1,391 @@
+"""
+PyTorch Dataset API for Neural Ready Archive (NRA).
+
+Provides high-performance, process-safe, and distributed-ready PyTorch Dataset
+implementations designed to feed training pipelines directly from local or remote
+deduplicated NRA archives.
+"""
+
+import os
+import math
+import logging
+from typing import Callable, Optional, Union, Dict, Any, Tuple
+
+import torch
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
+
+import nra
+
+logger = logging.getLogger(__name__)
+
+class NRAMapDataset(Dataset):
+    """
+    Map-style PyTorch Dataset for local NRA BETA archives.
+    
+    Guarantees thread and process safety when used with PyTorch DataLoader
+    `num_workers > 0` by deferring the archive file-descriptor opening to
+    each worker's process initialization (lazy loading pattern).
+    
+    Example:
+        >>> from nra_datasets.pytorch import NRAMapDataset
+        >>> dataset = NRAMapDataset("/path/to/archive.nra", transform=lambda b: decode_img(b))
+        >>> loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
+        >>> for file_id, x in loader:
+        ...     train_step(x)
+    """
+    def __init__(
+        self, 
+        archive_path: str, 
+        transform: Optional[Callable[[bytes], Any]] = None,
+        return_tensors: bool = False
+    ):
+        """
+        Initialize the local NRA dataset.
+        
+        Args:
+            archive_path: Path to the local .nra archive.
+            transform: Optional callable to transform the raw bytes of each file.
+            return_tensors: If True (default), automatically wraps raw bytes in zero-copy torch.Tensors
+                            to enable PyTorch Shared Memory IPC across workers.
+        """
+        self.archive_path = os.path.abspath(archive_path)
+        if not os.path.exists(self.archive_path):
+            raise FileNotFoundError(f"NRA archive not found: {self.archive_path}")
+            
+        self.transform = transform
+        self.return_tensors = return_tensors
+        
+        # Read the file list in the main process to establish dataset size
+        temp_archive = nra.BetaArchive(self.archive_path)
+        self.file_ids = temp_archive.file_ids()
+        self._archive = None  # Process-local cache
+
+    def _get_archive(self) -> nra.BetaArchive:
+        """Process-safe archive accessor (lazy initialization)."""
+        if self._archive is None:
+            self._archive = nra.BetaArchive(self.archive_path)
+        return self._archive
+
+    def __len__(self) -> int:
+        return len(self.file_ids)
+
+    def __getitem__(self, idx: int) -> Tuple[str, Any]:
+        """
+        Retrieve a sample by index.
+        
+        Args:
+            idx: Index of the file to read.
+            
+        Returns:
+            Tuple of (file_id, data), where data is raw bytes, transformed object, or torch.Tensor.
+        """
+        archive = self._get_archive()
+        file_id = self.file_ids[idx]
+        try:
+            raw_bytes = archive.read_file(file_id)
+        except Exception as e:
+            raise KeyError(f"Failed to read file_id '{file_id}' at index {idx} from archive: {e}")
+
+        if self.transform is not None:
+            data = self.transform(raw_bytes)
+        elif self.return_tensors:
+            data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
+        else:
+            data = raw_bytes
+        return file_id, data
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_archive'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._archive = None
+
+
+class NRACloudDataset(Dataset):
+    """
+    Map-style PyTorch Dataset for remote Cloud Streaming NRA archives.
+    
+    Streams chunks on-demand over HTTP/S3 range requests. Implements background
+    prefetching to double-buffer network transfers: while the GPU processes
+    batch N, the CPU/Tokio worker pool pre-downloads blocks for batch N+1.
+    
+    Example:
+        >>> from nra_datasets.pytorch import NRACloudDataset
+        >>> dataset = NRACloudDataset("https://my-bucket.s3.amazonaws.com/dataset.nra")
+        >>> loader = DataLoader(dataset, batch_size=32, num_workers=4)
+        >>> for file_id, x in loader:
+        ...     train_step(x)
+    """
+    def __init__(
+        self, 
+        url: str, 
+        transform: Optional[Callable[[bytes], Any]] = None,
+        prefetch_lookahead: int = 16,
+        return_tensors: bool = False
+    ):
+        """
+        Initialize the Cloud NRA dataset.
+        
+        Args:
+            url: HTTP/S3 URL of the remote .nra archive.
+            transform: Optional callable to transform raw bytes.
+            prefetch_lookahead: Number of files to look ahead for background prefetching.
+                                Set to 0 to disable prefetching.
+            return_tensors: If True (default), automatically wraps raw bytes in zero-copy torch.Tensors
+                            to enable PyTorch Shared Memory IPC across workers.
+        """
+        if not url.startswith(("http://", "https://")):
+            raise ValueError(f"NRACloudDataset requires an HTTP/HTTPS URL, got: {url}")
+            
+        self.url = url
+        self.transform = transform
+        self.return_tensors = return_tensors
+        
+        env_prefetch = os.environ.get("NRA_PREFETCH_DEPTH")
+        if env_prefetch is not None:
+            try:
+                prefetch_lookahead = int(env_prefetch)
+            except ValueError:
+                pass
+        self.prefetch_lookahead = prefetch_lookahead
+        
+        # Initialize once to fetch manifest/file list
+        temp_archive = nra.CloudArchive(url)
+        self.file_ids = temp_archive.file_ids()
+        self._archive = None
+
+    def _get_archive(self) -> nra.CloudArchive:
+        """Process-safe archive accessor (lazy initialization)."""
+        if self._archive is None:
+            self._archive = nra.CloudArchive(self.url)
+        return self._archive
+
+    def __len__(self) -> int:
+        return len(self.file_ids)
+
+    def __getitem__(self, idx: int) -> Tuple[str, Any]:
+        """
+        Retrieve a sample from the cloud archive.
+        
+        Triggers best-effort background prefetching for upcoming files.
+        """
+        archive = self._get_archive()
+        file_id = self.file_ids[idx]
+
+        # 1. Trigger background prefetch for upcoming blocks
+        if self.prefetch_lookahead > 0:
+            total_files = len(self.file_ids)
+            upcoming_ids = [
+                self.file_ids[(idx + i) % total_files]
+                for i in range(1, 1 + self.prefetch_lookahead)
+            ]
+            # Convert upcoming ids to block offsets and trigger async prefetch
+            offsets = archive.next_block_offsets(upcoming_ids, max_blocks=4)
+            if offsets:
+                archive.prefetch_blocks(offsets)
+
+        # 2. Fetch target file (may hit cache or perform HTTP Range request)
+        try:
+            raw_bytes = archive.read_file(file_id)
+        except Exception as e:
+            raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx}: {e}")
+
+        if self.transform is not None:
+            data = self.transform(raw_bytes)
+        elif self.return_tensors:
+            data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
+        else:
+            data = raw_bytes
+        return file_id, data
+
+    def metrics(self) -> Dict[str, Any]:
+        """Get the current snapshot of cloud streaming metrics (cache hits, misses, etc.)."""
+        archive = self._get_archive()
+        return archive.metrics()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_archive'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._archive = None
+
+
+class NRAIterableDataset(IterableDataset):
+    """
+    High-performance distributed-ready IterableDataset for NRA archives.
+    
+    Supports both local files and cloud URLs. Guarantees deterministic elastic
+    sharding across arbitrary numbers of PyTorch DataLoader workers and
+    distributed training ranks (DDP) using `DeterministicSampler`.
+    
+    Integrates block-window shuffling (`ShuffleMode::BlockWindow`) to maintain
+    cloud-streaming cache locality while ensuring SGD convergence.
+    
+    Example:
+        >>> from nra_datasets.pytorch import NRAIterableDataset
+        >>> dataset = NRAIterableDataset(
+        ...     "https://my-bucket.s3.amazonaws.com/dataset.nra",
+        ...     shuffle_mode="block_window",
+        ...     window_size=8,
+        ...     files_per_block=50
+        ... )
+        >>> loader = DataLoader(dataset, batch_size=32, num_workers=4)
+        >>> for epoch in range(10):
+        ...     dataset.set_epoch(epoch)
+        ...     for file_id, x in loader:
+        ...         train_step(x)
+    """
+    def __init__(
+        self,
+        source: str,
+        epoch: int = 0,
+        seed: int = 42,
+        shuffle_mode: Optional[str] = "global",
+        window_size: int = 8,
+        files_per_block: int = 50,
+        transform: Optional[Callable[[bytes], Any]] = None,
+        prefetch_lookahead: int = 16,
+        return_tensors: bool = False,
+    ):
+        """
+        Initialize the Iterable NRA dataset.
+        
+        Args:
+            source: Local filepath or HTTP URL to the .nra archive.
+            epoch: Initial training epoch (influences sampler permutation).
+            seed: Base random seed for shuffling.
+            shuffle_mode: One of "global", "block_window", or None.
+            window_size: Size of block window for sliding window shuffle.
+            files_per_block: Logical block size (in files) for block_window.
+            transform: Optional callable to transform raw bytes.
+            prefetch_lookahead: Lookahead distance for cloud prefetch.
+        """
+        self.source = source
+        self.epoch = epoch
+        self.seed = seed
+        
+        if shuffle_mode not in ("global", "block_window", None):
+            raise ValueError(f"Invalid shuffle_mode: {shuffle_mode}. Choose from 'global', 'block_window', or None.")
+        self.shuffle_mode = shuffle_mode
+        self.window_size = window_size
+        self.files_per_block = files_per_block
+        self.transform = transform
+        
+        env_prefetch = os.environ.get("NRA_PREFETCH_DEPTH")
+        if env_prefetch is not None:
+            try:
+                prefetch_lookahead = int(env_prefetch)
+            except ValueError:
+                pass
+        self.prefetch_lookahead = prefetch_lookahead
+        self.return_tensors = return_tensors
+        
+        self.is_cloud = source.startswith(("http://", "https://"))
+        
+        # Read the file list once in the main process to establish dataset size
+        if self.is_cloud:
+            temp_archive = nra.CloudArchive(source)
+        else:
+            temp_archive = nra.BetaArchive(source)
+            
+        self.file_ids = temp_archive.file_ids()
+        self._archive = None
+        self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
+
+    def set_epoch(self, epoch: int):
+        """
+        Set the current epoch. Call this at the start of each training epoch
+        to ensure different deterministic shuffling permutations.
+        """
+        self.epoch = epoch
+
+    def _get_archive(self) -> Union[nra.BetaArchive, nra.CloudArchive]:
+        """Lazy worker-safe initialization."""
+        if self._archive is None:
+            if self.is_cloud:
+                self._archive = nra.CloudArchive(self.source)
+            else:
+                self._archive = nra.BetaArchive(self.source)
+        return self._archive
+
+    def __iter__(self):
+        # 1. Determine Distributed rank/world_size
+        rank = 0
+        world_size = 1
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            world_size = torch.distributed.get_world_size()
+
+        # 2. Determine DataLoader worker_id/num_workers
+        worker_info = get_worker_info()
+        worker_id = 0
+        num_workers = 1
+        if worker_info is not None:
+            worker_id = worker_info.id
+            num_workers = worker_info.num_workers
+
+        # Calculate global worker coordinates
+        global_rank = rank * num_workers + worker_id
+        global_world_size = world_size * num_workers
+
+        # 3. Generate deterministic shard indices
+        if self.shuffle_mode == "global":
+            indices = self._sampler.shard(self.epoch, global_rank, global_world_size)
+        elif self.shuffle_mode == "block_window":
+            indices = self._sampler.shard_block_window(
+                self.epoch, 
+                global_rank, 
+                global_world_size, 
+                self.window_size, 
+                self.files_per_block
+            )
+        else:
+            # No shuffle: sequential scan but still sharded between workers
+            all_indices = list(range(len(self.file_ids)))
+            indices = all_indices[global_rank::global_world_size]
+
+        # 4. Stream samples
+        archive = self._get_archive()
+        if self.prefetch_lookahead > 0:
+            schedule_ids = [self.file_ids[idx] for idx in indices]
+            archive.set_prefetch_schedule(schedule_ids)
+        
+        for idx in indices:
+            file_id = self.file_ids[idx]
+            try:
+                raw_bytes = archive.read_file(file_id)
+            except Exception as e:
+                logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
+                continue
+
+            if self.transform is not None:
+                data = self.transform(raw_bytes)
+            elif self.return_tensors:
+                data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
+            else:
+                data = raw_bytes
+            yield file_id, data
+
+    def metrics(self) -> Dict[str, Any]:
+        """Get the current snapshot of cloud streaming metrics (only applicable to Cloud sources)."""
+        if not self.is_cloud:
+            return {}
+        archive = self._get_archive()
+        return archive.metrics()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_archive'] = None
+        state['_sampler'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._archive = None
+        self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))

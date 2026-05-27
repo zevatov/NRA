@@ -28,7 +28,7 @@ We ran a stress test on 60,000 small files (CIFAR-10):
 | 🏆 **NRA** | **3.3 seconds** (11.5x faster) | **150 milliseconds** (Zero-Download) |
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/zevatov/NRA/main/docs/assets/archiver_benchmark_en.png" alt="Archiver Benchmark" width="800"/>
+  <img src="https://raw.githubusercontent.com/zevatov/NRA/main/docs/assets/archiver_benchmark.gif" alt="Archiver Benchmark" width="800"/>
 </div>
 
 ---
@@ -38,7 +38,7 @@ We ran a stress test on 60,000 small files (CIFAR-10):
 NRA v4.5 is the **only** format that scores maximum across **all** technical parameters:
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/zevatov/NRA/main/docs/assets/radar_en.png" alt="NRA Competitive Radar" width="700"/>
+  <img src="https://raw.githubusercontent.com/zevatov/NRA/main/docs/assets/radar.gif" alt="NRA Competitive Radar" width="700"/>
 </div>
 
 ---

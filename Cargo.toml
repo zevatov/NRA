@@ -11,17 +11,19 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.3"
+version = "1.5.0"
 edition = "2024"
 authors = ["NRA Project Authors"]
 license = "MIT"
 description = "Neural Ready Archive: A fast, cloud-native file archive optimized for Machine Learning."
 
 [workspace.dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
 flatbuffers = "24.3.25"
 zstd = "0.13"
 sha2 = "0.10"
 crc32fast = "1.4"
+rand = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
 tokio = { version = "1.39", features = ["full"] }

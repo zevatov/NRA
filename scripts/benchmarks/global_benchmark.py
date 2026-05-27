@@ -25,14 +25,30 @@ try:
     from torch.utils.data import DataLoader, Dataset
     import matplotlib
     matplotlib.use('Agg')
+    import matplotlib as mpl
     import matplotlib.pyplot as plt
     import seaborn as sns
     import pandas as pd
     import nra
 except ImportError as e:
     print(f"Missing dependency: {e}")
-    print("Please run: pip install datasets huggingface_hub torch torchvision matplotlib seaborn pandas pyarrow")
     sys.exit(1)
+
+# Premium Dark Mode Theme
+BG_COLOR = "#0D1117"
+PANEL_COLOR = "#161B22"
+TEXT_COLOR = "#E6EDF3"
+ACCENT_PURPLE = "#A371F7" # Bright Purple for NRA
+DARK_PURPLE = "#6E40C9"   # Darker Purple for border
+MUTED_GREY = "#8B949E"    # Grey for legacy formats
+GRID_COLOR = "#484F58"    # Brighter Grey for grid lines
+
+mpl.rcParams['text.color'] = TEXT_COLOR
+mpl.rcParams['axes.labelcolor'] = TEXT_COLOR
+mpl.rcParams['xtick.color'] = TEXT_COLOR
+mpl.rcParams['ytick.color'] = TEXT_COLOR
+mpl.rcParams['font.family'] = 'sans-serif'
+mpl.rcParams['font.sans-serif'] = ['JetBrains Mono', 'Fira Code', 'Inter', 'Roboto', 'Arial']
 
 # ==========================================
 # Configuration
@@ -40,7 +56,7 @@ except ImportError as e:
 WORKSPACE = Path("/tmp/nra_global_benchmark")
 RAW_DIR = WORKSPACE / "raw_data"
 PACKED_DIR = WORKSPACE / "packed_data"
-RESULTS_DIR = Path(__file__).parent.parent / "docs" / "assets"
+RESULTS_DIR = Path(__file__).parent.parent.parent / "docs" / "assets"
 
 os.makedirs(RAW_DIR, exist_ok=True)
 os.makedirs(PACKED_DIR, exist_ok=True)
@@ -55,11 +71,25 @@ DATASETS = {
 }
 
 # Ensure nra-cli is built
-subprocess.run(["cargo", "build", "--release", "-p", "nra-cli"], cwd=Path(__file__).parent.parent, check=True)
-NRA_CLI = Path(__file__).parent.parent / "target" / "release" / "nra-cli"
+subprocess.run(["cargo", "build", "--release", "-p", "nra-cli"], cwd=Path(__file__).parent.parent.parent, check=True)
+NRA_CLI = Path(__file__).parent.parent.parent / "target" / "release" / "nra-cli"
 
 # ==========================================
 # 1. Dataset Preparation (Download & Extract)
+def is_populated(path):
+    p = Path(path)
+    if p.exists() and any(p.iterdir()):
+        return True
+    if p.exists():
+        try:
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        except Exception:
+            pass
+    return False
+
 # ==========================================
 def prepare_datasets():
     print("\n" + "="*50)
@@ -68,7 +98,7 @@ def prepare_datasets():
     
     # 1. Multimodal (Pokemon)
     poke_dir = RAW_DIR / "multimodal"
-    if not poke_dir.exists():
+    if not is_populated(poke_dir):
         print("Downloading Pokemon BLIP Captions...")
         os.makedirs(poke_dir)
         ds = datasets.load_dataset(DATASETS["multimodal"]["hf_path"], split=DATASETS["multimodal"]["split"])
@@ -82,7 +112,7 @@ def prepare_datasets():
 
     # 2. Text (Wikitext)
     text_dir = RAW_DIR / "text"
-    if not text_dir.exists():
+    if not is_populated(text_dir):
         print("Downloading Wikitext...")
         os.makedirs(text_dir)
         ds = datasets.load_dataset(DATASETS["text"]["hf_path"], DATASETS["text"]["config"], split=DATASETS["text"]["split"])
@@ -94,7 +124,7 @@ def prepare_datasets():
 
     # 3. Audio (Minds14)
     audio_dir = RAW_DIR / "audio"
-    if not audio_dir.exists():
+    if not is_populated(audio_dir):
         print("Downloading Minds14 Audio...")
         os.makedirs(audio_dir)
         ds = datasets.load_dataset(DATASETS["audio"]["hf_path"], DATASETS["audio"]["config"], split=DATASETS["audio"]["split"])
@@ -110,7 +140,7 @@ def prepare_datasets():
         
     # 4. Tensors (SafeTensors)
     tensors_dir = RAW_DIR / "tensors"
-    if not tensors_dir.exists():
+    if not is_populated(tensors_dir):
         print("Downloading TinyLlama SafeTensors...")
         os.makedirs(tensors_dir)
         # We use snapshot_download to get specific files
@@ -120,9 +150,9 @@ def prepare_datasets():
         
     # 5. Vision (Food-101 from local .benchmark_data)
     vision_dir = RAW_DIR / "vision"
-    local_tar = Path(__file__).parent.parent / ".benchmark_data" / "food-101.tar.gz"
+    local_tar = Path(__file__).parent.parent.parent / ".benchmark_data" / "food-101.tar.gz"
     
-    if local_tar.exists() and not vision_dir.exists():
+    if local_tar.exists() and not is_populated(vision_dir):
         print(f"Unpacking Food-101 from {local_tar}...")
         os.makedirs(vision_dir)
         subprocess.run(["tar", "-xzf", str(local_tar), "-C", str(vision_dir)], check=True)
@@ -144,7 +174,7 @@ def prepare_datasets():
                 shutil.rmtree(d, ignore_errors=True)
                 
         print(f"  -> Extracted Food-101 to {vision_dir}")
-    elif not vision_dir.exists():
+    elif not is_populated(vision_dir):
         print("Downloading Food-101...")
         os.makedirs(vision_dir)
         ds = datasets.load_dataset(DATASETS["vision"]["hf_path"], split=DATASETS["vision"]["split"])
@@ -250,7 +280,7 @@ def run_benchmarks():
     # We will use python's http.server to simulate cloud storage locally in a separate process
     # to avoid Python GIL deadlocks with Rust Tokio blocking calls.
     print("  -> Starting Local HTTP Range Server on port 8080 (subprocess)")
-    range_server_script = Path(__file__).parent / "range_server.py"
+    range_server_script = Path(__file__).parent.parent / "utils" / "range_server.py"
     server_process = subprocess.Popen(
         [sys.executable, str(range_server_script), "8080"],
         cwd=str(PACKED_DIR),
@@ -328,50 +358,80 @@ def run_benchmarks():
 # 4. Generate Selling Charts
 # ==========================================
 def render_charts(storage, fps, cold_start, random_access):
-    print("\n" + "="*50)
-    print("4. GENERATING CHARTS & TABLES")
-    print("="*50)
-    
+    def setup_axes(ax, title, xlabel, ylabel=''):
+        ax.set_facecolor(BG_COLOR)
+        ax.figure.set_facecolor(BG_COLOR)
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        ax.spines['left'].set_color(GRID_COLOR)
+        ax.spines['bottom'].set_color(GRID_COLOR)
+        ax.grid(axis='x', color=GRID_COLOR, linestyle='--', alpha=0.5)
+        ax.set_title(title, pad=20, fontsize=16, fontweight='bold', color=TEXT_COLOR)
+        ax.set_xlabel(xlabel, fontsize=12, fontweight='bold', color=TEXT_COLOR)
+        if ylabel:
+            ax.set_ylabel(ylabel, fontsize=12, fontweight='bold', color=TEXT_COLOR)
+        ax.invert_yaxis()
+
     # 1. Storage Comparison
-    plt.figure(figsize=(10, 6))
-    df_storage = pd.DataFrame(storage).T
-    df_storage = df_storage / 1024 / 1024 # to MB
-    df_storage.plot(kind='bar', figsize=(10, 6), colormap='viridis')
-    plt.title('Storage Size (MB) across Data Types', fontsize=16)
-    plt.ylabel('Size (MB)')
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=BG_COLOR)
+    df_storage = pd.DataFrame(storage).T / 1024 / 1024
+    colors_storage = [MUTED_GREY, ACCENT_PURPLE]
+    df_storage.plot(kind='barh', ax=ax, color=colors_storage, width=0.8)
+    setup_axes(ax, 'Storage Size (MB) across Data Types', 'Size (MB) - Lower is Better')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.0f}", (w + 2, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'storage_comparison.png', dpi=300)
+    plt.savefig(RESULTS_DIR / 'storage_comparison.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
+    plt.close()
     
     # 2. FPS Comparison
-    plt.figure(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(12, 6), facecolor=BG_COLOR)
     df_fps = pd.DataFrame(fps)
-    df_fps.plot(kind='bar', figsize=(10, 6), colormap='Set2')
-    plt.title('PyTorch Dataloader Speed (Files/Sec)', fontsize=16)
-    plt.ylabel('Items / Second')
-    plt.xticks(rotation=0)
+    colors_fps = [MUTED_GREY, '#FF7B72', '#D2A8FF', '#E3B341', ACCENT_PURPLE]
+    df_fps.plot(kind='barh', ax=ax, color=colors_fps, width=0.8)
+    setup_axes(ax, 'PyTorch Dataloader Speed (Files/Sec)', 'Items / Second')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.0f}", (w + 100, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'fps_comparison.png', dpi=300)
+    plt.savefig(RESULTS_DIR / 'fps_comparison.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
+    plt.close()
     
-    # 3. Cold Start Time
-    plt.figure(figsize=(10, 6))
+    # 3. Cold Start
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=BG_COLOR)
     df_cold = pd.DataFrame(cold_start)
-    df_cold.plot(kind='bar', figsize=(10, 6), color=['#d62728', '#2ca02c', '#1f77b4'])
-    plt.title('Cold Start Time (Seconds to First Batch)', fontsize=16)
-    plt.ylabel('Seconds (Lower is Better)')
-    plt.xticks(rotation=0)
-    plt.yscale('log') # Log scale since TTFB is < 1s and unpack is huge
+    colors_cold = ['#FF7B72', '#E3B341', '#58A6FF', ACCENT_PURPLE]
+    df_cold.plot(kind='barh', ax=ax, color=colors_cold, width=0.8)
+    setup_axes(ax, 'Cold Start Time (Seconds to First Batch)', 'Seconds (Lower is Better)')
+    ax.set_xscale('log')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.2f}s", (w * 1.1, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=9, fontweight='bold', color=TEXT_COLOR)
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'cold_start_comparison.png', dpi=300)
+    plt.savefig(RESULTS_DIR / 'cold_start_comparison.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
+    plt.close()
     
     # 4. Random Access Penalty
-    plt.figure(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(8, 5), facecolor=BG_COLOR)
     df_rand = pd.DataFrame(random_access)
-    df_rand.plot(kind='bar', figsize=(8, 5), color=['#ff7f0e', '#1f77b4'])
-    plt.title('Random Access Penalty (Needle in a Haystack)', fontsize=16)
-    plt.ylabel('Seconds (Lower is Better)')
-    plt.xticks(rotation=0)
+    colors_rand = ['#FF7B72', ACCENT_PURPLE]
+    df_rand.plot(kind='barh', ax=ax, color=colors_rand, width=0.8)
+    setup_axes(ax, 'Random Access Penalty (Needle in a Haystack)', 'Seconds (Lower is Better)')
+    ax.legend(facecolor=PANEL_COLOR, edgecolor=GRID_COLOR)
+    for p in ax.patches:
+        w = p.get_width()
+        if w > 0:
+            ax.annotate(f"{w:.3f}s", (w + 0.01, p.get_y() + p.get_height() / 2.), ha='left', va='center', fontsize=10, fontweight='bold', color=TEXT_COLOR)
     plt.tight_layout()
-    plt.savefig(RESULTS_DIR / 'random_access_penalty.png', dpi=300)
+    plt.savefig(RESULTS_DIR / 'random_access_penalty.png', dpi=300, bbox_inches='tight', facecolor=BG_COLOR)
+    plt.close()
     
     print(f"Charts saved to {RESULTS_DIR}")
     print("\n🎉 GLOBAL BENCHMARK COMPLETE!")

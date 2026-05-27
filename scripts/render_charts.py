@@ -31,15 +31,15 @@ def create_radar_chart(lang="en", animated=True):
     categories = ['Cloud Streaming', 'Random Access', 'Storage Efficiency', 'Simplicity', 'Data Universality', 
                   'Fault Tolerance', 'Encryption (AES)', 'Delta Updates', 'PyTorch Integration']
     if lang == "ru":
-        categories = ['Cloud Streaming', 'Random Access', 'Storage Efficiency', 'Simplicity', 'Data Universality', 
-                      'Fault Tolerance', 'Encryption (AES)', 'Delta Updates', 'PyTorch Integration']
+        categories = ['Облачный Стриминг', 'Случайный Доступ', 'Эффективность Хранения', 'Простота', 'Универсальность', 
+                      'Отказоустойчивость', 'Шифрование (AES)', 'Дельта Обновления', 'Интеграция с PyTorch']
                       
     N = len(categories)
     
     # Values from 1 to 5
     data = {
         'NRA v4.5':           np.array([4, 5, 5, 3, 5, 4, 5, 5, 5]),
-        'WebDataset':         np.array([3, 1, 1, 3, 4, 3, 1, 1, 5]),
+        'WebDataset':         np.array([4, 1, 1, 3, 4, 3, 1, 1, 5]),
         'TFRecord / Parquet': np.array([1, 2, 3, 2, 2, 3, 2, 3, 4]),
         'Tar.gz':             np.array([1, 1, 4, 4, 5, 1, 1, 1, 2]),
         'Classic Tar':        np.array([1, 1, 1, 4, 5, 1, 1, 1, 2]),
@@ -48,29 +48,38 @@ def create_radar_chart(lang="en", animated=True):
     
     colors = {
         'NRA v4.5': ACCENT_PURPLE,
-        'WebDataset': '#D29922', # Orange/Yellowish
-        'TFRecord / Parquet': '#238636', # Green
-        'Tar.gz': '#58A6FF', # Blue
-        'Classic Tar': '#F85149', # Red
-        'Raw Disk / S3': MUTED_GREY
+        'WebDataset': '#E3B341', # Bright Yellow/Orange
+        'TFRecord / Parquet': '#3FB950', # Bright Green
+        'Tar.gz': '#58A6FF', # Bright Blue
+        'Classic Tar': '#FF7B72', # Bright Red
+        'Raw Disk / S3': '#C9D1D9' # Bright Silver/Grey
     }
     
     styles = {
         'NRA v4.5': 'solid',
-        'WebDataset': 'dashed',
-        'TFRecord / Parquet': 'dashdot',
-        'Tar.gz': 'dotted',
-        'Classic Tar': 'dotted',
-        'Raw Disk / S3': 'solid'
+        'WebDataset': 'solid',
+        'TFRecord / Parquet': (0, (2, 2)), # tight dashed
+        'Tar.gz': (0, (5, 5)), # dashed
+        'Classic Tar': 'solid',
+        'Raw Disk / S3': (0, (5, 5)) # dashed
     }
     
     linewidths = {
-        'NRA v4.5': 3.0,
-        'WebDataset': 1.5,
-        'TFRecord / Parquet': 1.5,
-        'Tar.gz': 1.5,
-        'Classic Tar': 1.5,
-        'Raw Disk / S3': 1.5
+        'NRA v4.5': 3.5,
+        'WebDataset': 2.0,
+        'TFRecord / Parquet': 2.0,
+        'Tar.gz': 2.0,
+        'Classic Tar': 2.0,
+        'Raw Disk / S3': 2.0
+    }
+    
+    alphas = {
+        'NRA v4.5': 1.0,
+        'WebDataset': 1.0,
+        'TFRecord / Parquet': 1.0,
+        'Tar.gz': 1.0,
+        'Classic Tar': 1.0,
+        'Raw Disk / S3': 1.0
     }
 
     angles = [n / float(N) * 2 * np.pi for n in range(N)]
@@ -86,11 +95,41 @@ def create_radar_chart(lang="en", animated=True):
     # Add padding to labels so they don't overlap
     ax.tick_params(pad=30)
     
+    # Pre-calculate linestyles for each format and segment
+    segment_linestyles = {}
+    for i in range(N):
+        groups = {}
+        for name in data:
+            v_s = data[name][i]
+            v_e = data[name][i+1]
+            groups.setdefault((v_s, v_e), []).append(name)
+            
+        for seg, fmts in groups.items():
+            num_fmts = len(fmts)
+            if num_fmts == 1:
+                segment_linestyles[(fmts[0], i)] = 'solid'
+            else:
+                dash_len = 8
+                total_cyc = dash_len * num_fmts
+                for idx, name in enumerate(fmts):
+                    offset = idx * dash_len
+                    on_off = (dash_len, total_cyc - dash_len)
+                    segment_linestyles[(name, i)] = (offset, on_off)
+    
     lines = {}
     fills = {}
     
+    # Create dummy lines for the legend so they show as solid
     for name in data:
-        lines[name], = ax.plot([], [], linewidth=linewidths[name], linestyle=styles[name], color=colors[name], label=name, zorder=5)
+        ax.plot([], [], linewidth=linewidths[name], linestyle='solid', color=colors[name], label=name)
+    
+    for name in data:
+        lines[name] = []
+        for i in range(N):
+            ls = segment_linestyles[(name, i)]
+            line, = ax.plot([], [], linewidth=linewidths[name], linestyle=ls, color=colors[name], zorder=5, alpha=alphas[name])
+            lines[name].append(line)
+            
         if name == 'NRA v4.5':
             fills[name] = ax.fill([], [], color=colors[name], alpha=0.3, zorder=0)[0]
 
@@ -139,18 +178,35 @@ def create_radar_chart(lang="en", animated=True):
                 
                 if prog > 0:
                     c_vals = data[name] * prog
-                    lines[name].set_data(angles, c_vals)
+                    for j in range(N):
+                        a_s = angles[j]
+                        a_e = angles[j+1]
+                        v_s = c_vals[j]
+                        v_e = c_vals[j+1]
+                        lines[name][j].set_data([a_s, a_e], [v_s, v_e])
+                    
                     if name == 'NRA v4.5':
                         fills[name].set_xy(np.column_stack((angles, c_vals)))
             
-            return list(lines.values()) + list(fills.values())
+            # return all segments and fills
+            all_artists = []
+            for name in format_keys:
+                all_artists.extend(lines[name])
+            all_artists.extend(fills.values())
+            return all_artists
 
         out_path = f"../docs/assets/radar{suffix}.gif"
         anim = FuncAnimation(fig, update, frames=total_anim_frames + PAUSE_FRAMES, interval=1000/FPS, blit=False)
         anim.save(out_path, writer=PillowWriter(fps=FPS))
     else:
         for name in data:
-            lines[name].set_data(angles, data[name])
+            for i in range(N):
+                a_s = angles[i]
+                a_e = angles[i+1]
+                v_s = data[name][i]
+                v_e = data[name][i+1]
+                lines[name][i].set_data([a_s, a_e], [v_s, v_e])
+                
             if name == 'NRA v4.5':
                 fills[name].set_xy(np.column_stack((angles, data[name])))
                 
@@ -276,22 +332,15 @@ def create_bar_chart(lang="en", animated=True):
             texts_size[i].set_text(f"{int(sizes[i])}MB")
             
         out_path = f"../docs/assets/archiver_benchmark{suffix}.png"
-        plt.tight_layout()
-        plt.savefig(out_path, dpi=300, facecolor=BG_COLOR, bbox_inches='tight', transparent=False)
+        plt.savefig(out_path, dpi=300, facecolor=BG_COLOR, transparent=False)
         
     plt.close()
 
 if __name__ == "__main__":
     os.makedirs("../docs/assets", exist_ok=True)
-    # Generate Animated GIFs for README
-    create_bar_chart("en", animated=True)
-    create_bar_chart("ru", animated=True)
-    create_radar_chart("en", animated=True)
-    create_radar_chart("ru", animated=True)
-    
     # Generate Static PNGs for Whitepaper
     create_bar_chart("en", animated=False)
     create_bar_chart("ru", animated=False)
     create_radar_chart("en", animated=False)
     create_radar_chart("ru", animated=False)
-    print("Animated GIFs and Static PNGs generated in docs/assets/")
+    print("Static PNGs generated.")

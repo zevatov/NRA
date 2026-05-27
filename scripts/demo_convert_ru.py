@@ -4,10 +4,10 @@ import sys, time, os, tempfile, subprocess, tarfile
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
-GREEN = "\033[32m"
-CYAN = "\033[36m"
-YELLOW = "\033[33m"
-RED = "\033[31m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+YELLOW = "\033[93m"
+RED = "\033[91m"
 RESET = "\033[0m"
 NRA_CLI = "/Users/stanislav/Desktop/NAP/nra/target/release/nra-cli"
 

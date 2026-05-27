@@ -5,7 +5,7 @@
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-1.0.3-brightgreen)](https://pypi.org/project/nra/1.0.3/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-1.5.0-brightgreen)](https://pypi.org/project/nra/1.5.0/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -36,7 +36,7 @@
 NRA выжимает 100% из всех ядер вашего процессора (благодаря Rust Rayon) и склеивает файлы в 4-мегабайтные Solid-блоки, обеспечивая мгновенный случайный доступ O(1).
 
 <div align="center">
-  <img src="docs/assets/archiver_benchmark_ru.gif" alt="Archiver Benchmark" width="800"/>
+  <img src="docs/assets/archiver_benchmark_ru.png" alt="Archiver Benchmark" width="800"/>
 </div>
 
 ---
@@ -46,7 +46,7 @@ NRA выжимает 100% из всех ядер вашего процессор
 NRA v4.5 — **единственный** формат, который набирает максимум по **всем** техническим параметрам: Cloud Streaming, Random Access, PyTorch Integration, Шифрование, Дедупликация и Отказоустойчивость.
 
 <div align="center">
-  <img src="docs/assets/radar_ru.gif" alt="Competitive Radar" width="700"/>
+  <img src="docs/assets/radar_ru.png" alt="Competitive Radar" width="700"/>
 </div>
 
 > **Подробнее:** [Полный Технический Whitepaper](docs/nra_whitepaper_ru.md) с 8 графиками бенчмарков.
@@ -64,7 +64,7 @@ NRA v4.5 — **единственный** формат, который наби�
 Мы разместили предобработанный CIFAR-10 в формате `.nra` на Hugging Face. **Обучи модель прямо сейчас, не скачивая ни одного байта:**
 
 ```bash
-pip install nra==1.0.3 torch
+pip install nra==1.5.0 torch
 ```
 
 ```python

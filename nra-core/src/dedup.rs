@@ -83,6 +83,19 @@ impl ChunkStore {
     }
 }
 
+fn is_compressed_file(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    lower.ends_with(".jpg") ||
+    lower.ends_with(".jpeg") ||
+    lower.ends_with(".png") ||
+    lower.ends_with(".webp") ||
+    lower.ends_with(".mp4") ||
+    lower.ends_with(".zip") ||
+    lower.ends_with(".gz") ||
+    lower.ends_with(".tgz") ||
+    lower.ends_with(".tar.gz")
+}
+
 pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
     let mut chunk_hashes = Vec::new();
     let mut chunks = Vec::new();
@@ -98,27 +111,62 @@ pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
         );
     }
 
-    let chunker = FastCDC::new(data, CDC_MIN_SIZE, CDC_AVG_SIZE, CDC_MAX_SIZE);
+    let bypass_enabled = std::env::var("NRA_CDC_BYPASS")
+        .ok()
+        .map(|v| v.to_lowercase() == "true")
+        .unwrap_or(true);
 
-    for chunk_entry in chunker {
-        let chunk_data = &data[chunk_entry.offset..chunk_entry.offset + chunk_entry.length];
-        let hash: [u8; 32] = blake3::hash(chunk_data).into();
-        
+    if bypass_enabled && is_compressed_file(file_id) {
+        let hash: [u8; 32] = blake3::hash(data).into();
         chunk_hashes.push(hash);
         chunks.push(Chunk {
             hash,
-            data: chunk_data.to_vec(),
+            data: data.to_vec(),
         });
-    }
+        (
+            FileRecipe {
+                file_id: file_id.to_string(),
+                original_size: data.len() as u64,
+                chunk_hashes,
+            },
+            chunks,
+        )
+    } else {
+        let min_size = std::env::var("NRA_CDC_MIN")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(CDC_MIN_SIZE);
+        let avg_size = std::env::var("NRA_CDC_AVG")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(CDC_AVG_SIZE);
+        let max_size = std::env::var("NRA_CDC_MAX")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(CDC_MAX_SIZE);
 
-    (
-        FileRecipe {
-            file_id: file_id.to_string(),
-            original_size: data.len() as u64,
-            chunk_hashes,
-        },
-        chunks,
-    )
+        let chunker = FastCDC::new(data, min_size, avg_size, max_size);
+
+        for chunk_entry in chunker {
+            let chunk_data = &data[chunk_entry.offset..chunk_entry.offset + chunk_entry.length];
+            let hash: [u8; 32] = blake3::hash(chunk_data).into();
+            
+            chunk_hashes.push(hash);
+            chunks.push(Chunk {
+                hash,
+                data: chunk_data.to_vec(),
+            });
+        }
+
+        (
+            FileRecipe {
+                file_id: file_id.to_string(),
+                original_size: data.len() as u64,
+                chunk_hashes,
+            },
+            chunks,
+        )
+    }
 }
 
 impl ChunkStore {

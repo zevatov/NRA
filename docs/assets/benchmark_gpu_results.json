@@ -1,0 +1,42 @@
+{
+    "sequential": {
+        "nra": {
+            "avg_epoch_time_sec": 0.0906914472579956,
+            "avg_io_wait_ms": 0.9252727031707764,
+            "gpu_utilization_ratio": 0.8367611974631133,
+            "throughput_fps": 11026.39808090434
+        },
+        "webdataset": {
+            "avg_epoch_time_sec": 0.15639269351959229,
+            "avg_io_wait_ms": 5.875729024410248,
+            "gpu_utilization_ratio": 0.39887431903085335,
+            "throughput_fps": 6394.160606196886
+        },
+        "arrow": {
+            "avg_epoch_time_sec": 0.0905449390411377,
+            "avg_io_wait_ms": 0.8999854326248169,
+            "gpu_utilization_ratio": 0.8409655241420533,
+            "throughput_fps": 11044.23958522591
+        }
+    },
+    "random": {
+        "nra": {
+            "avg_epoch_time_sec": 0.09277498722076416,
+            "avg_io_wait_ms": 1.0111257433891296,
+            "gpu_utilization_ratio": 0.8256209741562192,
+            "throughput_fps": 10778.76731602705
+        },
+        "webdataset": {
+            "avg_epoch_time_sec": 0.157645583152771,
+            "avg_io_wait_ms": 5.424968898296356,
+            "gpu_utilization_ratio": 0.4494009877293794,
+            "throughput_fps": 6343.3429595735715
+        },
+        "arrow": {
+            "avg_epoch_time_sec": 0.09113740921020508,
+            "avg_io_wait_ms": 0.9886100888252258,
+            "gpu_utilization_ratio": 0.8264405192304674,
+            "throughput_fps": 10972.442695770918
+        }
+    }
+}

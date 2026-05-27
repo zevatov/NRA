@@ -42,13 +42,16 @@ impl Archive {
     }
 
     /// Read a file by its ID. Returns the raw bytes.
-    pub fn read_file(&self, file_id: &str) -> PyResult<Vec<u8>> {
+    pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
         let mut reader = self
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Poisoned lock"))?;
         match reader.read_file(file_id) {
-            Ok(data) => Ok(data),
+            Ok(data) => {
+                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
+                Ok(py_bytes.into())
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     Err(PyKeyError::new_err(format!(
@@ -77,9 +80,12 @@ impl Archive {
     }
 
     /// Magic method to allow archive["file_id"]
-    pub fn __getitem__(&self, file_id: &str) -> PyResult<Vec<u8>> {
-        self.read_file(file_id)
+    pub fn __getitem__(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
+        self.read_file(py, file_id)
     }
+
+    /// Register training schedule for local archive.
+    pub fn set_prefetch_schedule(&self, _upcoming_file_ids: Vec<String>) {}
 }
 
 /// Neural Ready Archive (NRA) BETA Python Bindings.
@@ -112,13 +118,16 @@ impl BetaArchive {
             .collect())
     }
 
-    pub fn read_file(&self, file_id: &str) -> PyResult<Vec<u8>> {
+    pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
         let mut reader = self
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Poisoned lock"))?;
         match reader.read_file(file_id) {
-            Ok(data) => Ok(data),
+            Ok(data) => {
+                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
+                Ok(py_bytes.into())
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     Err(PyKeyError::new_err(format!(
@@ -144,8 +153,72 @@ impl BetaArchive {
         self.len()
     }
 
-    pub fn __getitem__(&self, file_id: &str) -> PyResult<Vec<u8>> {
-        self.read_file(file_id)
+    pub fn __getitem__(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
+        self.read_file(py, file_id)
+    }
+
+    /// Register the training schedule (upcoming file IDs) for the entire epoch.
+    /// This runs background prefetching and decompression for local archives.
+    pub fn set_prefetch_schedule(&self, upcoming_file_ids: Vec<String>) {
+        let inner = self.inner.clone();
+        
+        // 1. Store schedule in the reader
+        {
+            if let Ok(mut reader) = inner.lock() {
+                reader.set_prefetch_schedule(upcoming_file_ids);
+            } else {
+                return;
+            }
+        }
+
+        // 2. Spawn background worker thread
+        std::thread::spawn(move || {
+            loop {
+                // Check if reader is dropped (strong_count <= 1)
+                if Arc::strong_count(&inner) <= 1 {
+                    break;
+                }
+
+                // 2a. Get the next block offset to prefetch and compressed data/info under lock
+                let prefetch_job = {
+                    let Ok(mut reader) = inner.lock() else { break; };
+                    if let Some(offset) = reader.next_prefetch_offset() {
+                        match reader.get_block_info_and_compressed_data(offset) {
+                            Ok((compressed, crc, encrypted)) => {
+                                let (key, dict) = reader.get_decryption_key_and_dict();
+                                Some((offset, compressed, crc, encrypted, key, dict))
+                            }
+                            Err(_) => {
+                                reader.cancel_prefetch(offset);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                // 2b. If we have a job, decompress outside the lock!
+                if let Some((offset, compressed, crc, encrypted, key, dict)) = prefetch_job {
+                    match BetaReader::decompress_block_data(&compressed, crc, encrypted, key, dict.as_deref()) {
+                        Ok(decompressed) => {
+                            // Insert decompressed block back into the cache under lock
+                            if let Ok(mut reader) = inner.lock() {
+                                reader.insert_prefetched_block(offset, decompressed);
+                            }
+                        }
+                        Err(_) => {
+                            if let Ok(mut reader) = inner.lock() {
+                                reader.cancel_prefetch(offset);
+                            }
+                        }
+                    }
+                } else {
+                    // No job, sleep briefly before checking again
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
     }
 }
 
@@ -187,19 +260,23 @@ pub struct CloudArchive {
 #[pymethods]
 impl CloudArchive {
     #[new]
-    pub fn new(url: &str) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, url: &str) -> PyResult<Self> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to start tokio runtime: {}", e)))?;
+        let rt = Arc::new(rt);
+        let rt_clone = rt.clone();
         
         let url_clone = url.to_string();
-        let reader = rt.block_on(async move {
-            let streamer = HttpRandomAccess::new(&url_clone);
-            AsyncBetaReader::open(streamer).await
+        let reader = py.allow_threads(move || {
+            rt_clone.block_on(async move {
+                let streamer = HttpRandomAccess::new(&url_clone);
+                AsyncBetaReader::open(streamer).await
+            })
         }).map_err(|e| PyIOError::new_err(format!("Failed to open cloud archive: {}", e)))?;
 
         Ok(Self {
             inner: Arc::new(reader),
-            rt: Arc::new(rt),
+            rt,
         })
     }
 
@@ -215,7 +292,7 @@ impl CloudArchive {
         self.len()
     }
 
-    pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<Vec<u8>> {
+    pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
         let inner = self.inner.clone();
         let rt = self.rt.clone();
         let file_id_str = file_id.to_string();
@@ -227,7 +304,10 @@ impl CloudArchive {
         });
 
         match result {
-            Ok(data) => Ok(data),
+            Ok(data) => {
+                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
+                Ok(py_bytes.into())
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     Err(PyKeyError::new_err(format!("File '{}' not found in cloud archive", file_id)))
@@ -238,8 +318,96 @@ impl CloudArchive {
         }
     }
 
-    pub fn __getitem__(&self, py: Python<'_>, file_id: &str) -> PyResult<Vec<u8>> {
+    pub fn __getitem__(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
         self.read_file(py, file_id)
+    }
+
+    /// Prefetch specific block offsets in the background.
+    pub fn prefetch_blocks(&self, block_offsets: Vec<u64>) {
+        let _guard = self.rt.enter();
+        self.inner.prefetch_blocks(&block_offsets);
+    }
+
+    /// Helper to translate upcoming file IDs into a list of unique block offsets.
+    pub fn next_block_offsets(&self, upcoming_file_ids: Vec<String>, max_blocks: usize) -> Vec<u64> {
+        let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
+        self.inner.next_block_offsets(&refs, max_blocks)
+    }
+
+    /// Retrieve a snapshot of the current cloud streaming metrics.
+    pub fn metrics(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let snap = self.inner.metrics_snapshot();
+        let dict = pyo3::types::PyDict::new_bound(py);
+        dict.set_item("chunks_read", snap.chunks_read)?;
+        dict.set_item("bytes_streamed", snap.bytes_streamed)?;
+        dict.set_item("cache_hits", snap.cache_hits)?;
+        dict.set_item("cache_misses", snap.cache_misses)?;
+        dict.set_item("cache_hit_rate", snap.cache_hit_rate)?;
+        dict.set_item("blocks_decompressed", snap.blocks_decompressed)?;
+        dict.set_item("files_read", snap.files_read)?;
+        dict.set_item("bytes_written", snap.bytes_written)?;
+        dict.set_item("rtt_ms", snap.rtt_ms)?;
+        Ok(dict.into())
+    }
+
+    /// Register the training schedule (upcoming file IDs) for the entire epoch.
+    /// This allows background tasks to prefetch blocks sequentially in advance,
+    /// matching the exact request pattern of the DataLoader.
+    pub fn set_prefetch_schedule(&self, upcoming_file_ids: Vec<String>) {
+        let inner = self.inner.clone();
+        let rt = self.rt.clone();
+        
+        rt.spawn(async move {
+            let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
+            let offsets = inner.next_block_offsets(&refs, refs.len());
+            
+            let mut active_tasks = 0;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+            
+            for offset in offsets {
+                // Determine prefetch concurrency dynamically based on the current network RTT at each step
+                loop {
+                    let rtt = inner.metrics_snapshot().rtt_ms;
+                    let concurrency = if rtt == 0 {
+                        4
+                    } else if rtt < 20 {
+                        2
+                    } else if rtt < 100 {
+                        4
+                    } else if rtt < 250 {
+                        8
+                    } else {
+                        16
+                    };
+
+                    if active_tasks < concurrency {
+                        break;
+                    }
+                    
+                    // Too many tasks, wait for one to complete
+                    if rx.recv().await.is_none() {
+                        break;
+                    }
+                    active_tasks -= 1;
+                }
+                
+                active_tasks += 1;
+                let reader = inner.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = reader.ensure_block_loaded(offset).await;
+                    let _ = tx.send(()).await;
+                });
+            }
+            
+            // Wait for remaining tasks to complete
+            while active_tasks > 0 {
+                if rx.recv().await.is_none() {
+                    break;
+                }
+                active_tasks -= 1;
+            }
+        });
     }
 }
 
@@ -274,6 +442,18 @@ impl DeterministicSampler {
     /// Get this worker's shard of indices.
     pub fn shard(&self, epoch: u64, rank: usize, world_size: usize) -> Vec<usize> {
         self.inner.shard(epoch, rank, world_size)
+    }
+
+    /// Get this worker's shard using block-window shuffle for cache-friendly distributed training.
+    pub fn shard_block_window(
+        &self,
+        epoch: u64,
+        rank: usize,
+        world_size: usize,
+        window_size: usize,
+        files_per_block: usize,
+    ) -> Vec<usize> {
+        self.inner.shard_block_window(epoch, rank, world_size, window_size, files_per_block)
     }
 }
 
