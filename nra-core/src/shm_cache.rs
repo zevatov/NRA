@@ -328,6 +328,62 @@ impl ShmBlockCache {
         None
     }
 
+    /// Read a specific chunk from a cached block in shared memory directly into the output slice.
+    pub fn read_block_chunk_into(&self, block_offset: u64, inner_offset: usize, length: usize, out: &mut [u8]) -> bool {
+        assert!(out.len() >= length);
+        for i in 0..NUM_SLOTS {
+            let slot = self.slot_header(i);
+
+            if slot.block_offset.load(Ordering::Acquire) == block_offset {
+                let mut state = slot.state.load(Ordering::Acquire);
+                let start_wait = Instant::now();
+
+                // If currently being written, wait with timeout
+                while state == STATE_WRITING {
+                    if start_wait.elapsed() > Duration::from_secs(5) {
+                        let _ = slot.state.compare_exchange(
+                            STATE_WRITING,
+                            STATE_EMPTY,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        return false;
+                    }
+                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(2));
+                    state = slot.state.load(Ordering::Acquire);
+                }
+
+                if state == STATE_VALID {
+                    // Try to reserve the slot by incrementing reader count
+                    slot.ref_count.fetch_add(1, Ordering::SeqCst);
+
+                    // Re-verify after incrementing to prevent race conditions
+                    if slot.block_offset.load(Ordering::Acquire) == block_offset
+                        && slot.state.load(Ordering::Acquire) == STATE_VALID
+                    {
+                        let size = slot.size.load(Ordering::Acquire) as usize;
+                        let end = inner_offset + length;
+                        if end <= size {
+                            let data = self.slot_data(i);
+                            out[..length].copy_from_slice(&data[inner_offset..end]);
+
+                            // Update LRU metrics
+                            let access = self.header().access_counter.fetch_add(1, Ordering::SeqCst);
+                            slot.last_access.store(access, Ordering::Release);
+
+                            slot.ref_count.fetch_sub(1, Ordering::SeqCst);
+                            return true;
+                        }
+                    }
+
+                    slot.ref_count.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        false
+    }
+
     /// Check if the cache contains a valid block at the given offset.
     pub fn contains(&self, block_offset: u64) -> bool {
         for i in 0..NUM_SLOTS {

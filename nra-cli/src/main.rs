@@ -427,7 +427,7 @@ fn unpack_beta(input: &Path, output: &Path) -> Result<()> {
     }
 
     use nra_core::beta_reader::BetaReader;
-    let mut reader = BetaReader::open(input).context("Failed to open BETA archive")?;
+    let reader = BetaReader::open(input).context("Failed to open BETA archive")?;
     let mut count = 0;
 
     let file_ids = reader.file_ids().to_vec();
@@ -606,7 +606,7 @@ fn verify_beta_archive(input: &Path) -> Result<()> {
     println!("🔍 Verifying NRA BETA archive: {}", input.display());
     let start = Instant::now();
 
-    let mut reader = BetaReader::open(input).context("Failed to open BETA archive")?;
+    let reader = BetaReader::open(input).context("Failed to open BETA archive")?;
     let manifest = reader.manifest().clone();
 
     let total_files = manifest.files.len();

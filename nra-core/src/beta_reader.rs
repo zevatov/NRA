@@ -14,6 +14,17 @@ use crate::crypto;
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::shm_cache::ShmBlockCache;
 
+struct CacheInner {
+    block_cache: HashMap<u64, Arc<Vec<u8>>>,
+    block_cache_order: Vec<u64>,
+}
+
+struct PrefetchInner {
+    schedule: Vec<String>,
+    current_idx: usize,
+    prefetching_offsets: HashSet<u64>,
+}
+
 pub struct BetaReader {
     mmap: Mmap,
     #[allow(dead_code)]
@@ -21,20 +32,18 @@ pub struct BetaReader {
     manifest: BetaManifest,
     /// Fast lookup: chunk hash → index into chunk_table
     chunk_index: HashMap<[u8; 32], usize>,
+    /// Fast lookup: file_id → index into files
+    file_index: HashMap<String, usize>,
     /// Bounded cache of decompressed blocks: block_offset → decompressed data.
     /// Limited to MAX_CACHED_BLOCKS entries to prevent OOM on large archives.
-    block_cache: HashMap<u64, Vec<u8>>,
-    /// Insertion order for LRU-style eviction
-    block_cache_order: Vec<u64>,
-    decryption_key: Option<[u8; 32]>,
+    cache: std::sync::Mutex<CacheInner>,
+    decryption_key: std::sync::RwLock<Option<[u8; 32]>>,
     metrics: Metrics,
     dictionary: Option<Vec<u8>>,
     /// Cached file IDs for zero-alloc access
     file_id_cache: Vec<String>,
-    prefetch_schedule: Vec<String>,
-    current_schedule_idx: usize,
-    prefetch_lookahead: usize,
-    prefetching_offsets: HashSet<u64>,
+    prefetch: std::sync::Mutex<PrefetchInner>,
+    prefetch_lookahead: std::sync::atomic::AtomicUsize,
     shm_cache: Option<Arc<ShmBlockCache>>,
 }
 
@@ -66,6 +75,19 @@ impl BetaReader {
 
         let mmap = unsafe { Mmap::map(&file)? };
 
+        #[cfg(target_family = "unix")]
+        {
+            unsafe {
+                let ptr = mmap.as_ptr() as *mut libc::c_void;
+                let len = mmap.len();
+                libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+                #[cfg(target_os = "linux")]
+                {
+                    libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+                }
+            }
+        }
+
         let dictionary = if let Some(dict_b64) = &manifest.dictionary {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             Some(STANDARD.decode(dict_b64).map_err(|e| {
@@ -76,6 +98,12 @@ impl BetaReader {
         };
 
         let file_id_cache: Vec<String> = manifest.files.iter().map(|f| f.id.clone()).collect();
+        let file_index: HashMap<String, usize> = manifest
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id.clone(), i))
+            .collect();
 
         // Sanity check: manifest summary must match actual file count
         if manifest.summary.total_files != manifest.files.len() as u64 {
@@ -115,22 +143,27 @@ impl BetaReader {
             header,
             manifest,
             chunk_index,
-            block_cache: HashMap::new(),
-            block_cache_order: Vec::new(),
-            decryption_key: crypto::key_from_env()?,
+            file_index,
+            cache: std::sync::Mutex::new(CacheInner {
+                block_cache: HashMap::new(),
+                block_cache_order: Vec::new(),
+            }),
+            decryption_key: std::sync::RwLock::new(crypto::key_from_env()?),
             metrics: Metrics::new(),
             dictionary,
             file_id_cache,
-            prefetch_schedule: Vec::new(),
-            current_schedule_idx: 0,
-            prefetch_lookahead: 16,
-            prefetching_offsets: HashSet::new(),
+            prefetch: std::sync::Mutex::new(PrefetchInner {
+                schedule: Vec::new(),
+                current_idx: 0,
+                prefetching_offsets: HashSet::new(),
+            }),
+            prefetch_lookahead: std::sync::atomic::AtomicUsize::new(16),
             shm_cache,
         })
     }
 
-    pub fn set_decryption_key(&mut self, key: [u8; 32]) {
-        self.decryption_key = Some(key);
+    pub fn set_decryption_key(&self, key: [u8; 32]) {
+        *self.decryption_key.write().unwrap() = Some(key);
     }
 
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
@@ -147,37 +180,38 @@ impl BetaReader {
     }
 
     pub fn file_size(&self, id: &str) -> Option<u64> {
-        self.manifest.files.iter().find(|f| f.id == id).map(|f| f.original_size)
+        self.file_index.get(id).map(|&idx| self.manifest.files[idx].original_size)
     }
 
     /// Read and reconstruct a file from its chunk recipe.
     #[must_use = "The read data should be used"]
-    pub fn read_file(&mut self, file_id: &str) -> io::Result<Vec<u8>> {
+    pub fn read_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
         // Update current schedule index if the file_id is part of the schedule
-        if !self.prefetch_schedule.is_empty() {
-            if self.current_schedule_idx < self.prefetch_schedule.len()
-                && self.prefetch_schedule[self.current_schedule_idx] == file_id
-            {
-                self.current_schedule_idx += 1;
-            } else if let Some(pos) = self.prefetch_schedule.iter().position(|x| x == file_id) {
-                // If it's a random jump, align the schedule index to it
-                self.current_schedule_idx = pos + 1;
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            if !prefetch.schedule.is_empty() {
+                if prefetch.current_idx < prefetch.schedule.len()
+                    && prefetch.schedule[prefetch.current_idx] == file_id
+                {
+                    prefetch.current_idx += 1;
+                    self.advise_next_lookahead_locked(&prefetch);
+                } else if let Some(pos) = prefetch.schedule.iter().position(|x| x == file_id) {
+                    // If it's a random jump, align the schedule index to it
+                    prefetch.current_idx = pos + 1;
+                    self.advise_next_lookahead_locked(&prefetch);
+                }
             }
         }
 
-        let file_record = self
-            .manifest
-            .files
-            .iter()
-            .find(|f| f.id == file_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest"))?;
+        let idx = *self.file_index.get(file_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
+        })?;
+        let file_record = &self.manifest.files[idx];
 
-        let chunk_hashes = file_record.chunks.clone();
         let expected_size = file_record.original_size as usize;
-
         let mut result = Vec::with_capacity(expected_size);
 
-        for hash in &chunk_hashes {
+        for hash in &file_record.chunks {
             let chunk_data = self.read_chunk(hash)?;
             result.extend_from_slice(&chunk_data);
         }
@@ -192,6 +226,7 @@ impl BetaReader {
             ));
         }
 
+        self.metrics.record_file_read();
         Ok(result)
     }
 
@@ -200,7 +235,8 @@ impl BetaReader {
         let mut offsets = Vec::new();
         let mut seen = HashSet::new();
         for file_id in upcoming_file_ids {
-            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+            if let Some(&idx) = self.file_index.get(*file_id) {
+                let file_record = &self.manifest.files[idx];
                 for chunk_hash in &file_record.chunks {
                     if let Some(&idx) = self.chunk_index.get(chunk_hash) {
                         let offset = self.manifest.chunk_table[idx].offset;
@@ -219,9 +255,12 @@ impl BetaReader {
     }
 
     /// Ensure a block at the given offset is loaded and decompressed in the cache.
-    pub fn ensure_block_loaded(&mut self, block_offset: u64) -> io::Result<()> {
-        if self.block_cache.contains_key(&block_offset) {
-            return Ok(());
+    pub fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
+        {
+            let cache = self.cache.lock().unwrap();
+            if cache.block_cache.contains_key(&block_offset) {
+                return Ok(());
+            }
         }
         if let Some(ref shm) = self.shm_cache {
             if shm.contains(block_offset) {
@@ -266,8 +305,9 @@ impl BetaReader {
         }
 
         // Decrypt if necessary, otherwise use the raw mmap slice directly
+        let key_opt = *self.decryption_key.read().unwrap();
         let decompression_input: std::borrow::Cow<[u8]> = if self.manifest.summary.encrypted {
-            let key = self.decryption_key.ok_or_else(|| {
+            let key = key_opt.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
             })?;
             std::borrow::Cow::Owned(crypto::decrypt_block(buf, &key)?)
@@ -283,22 +323,24 @@ impl BetaReader {
         if let Some(ref shm) = self.shm_cache {
             shm.write_block(block_offset, &decompressed);
         } else {
+            let mut cache = self.cache.lock().unwrap();
             // Evict oldest block if cache is full
-            if self.block_cache.len() >= MAX_CACHED_BLOCKS
-                && let Some(oldest_offset) = self.block_cache_order.first().copied() {
-                    self.block_cache.remove(&oldest_offset);
-                    self.block_cache_order.remove(0);
+            if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
+                if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
+                    cache.block_cache.remove(&oldest_offset);
+                    cache.block_cache_order.remove(0);
                 }
+            }
 
-            self.block_cache_order.push(block_offset);
-            self.block_cache.insert(block_offset, decompressed);
+            cache.block_cache_order.push(block_offset);
+            cache.block_cache.insert(block_offset, Arc::new(decompressed));
         }
 
         Ok(())
     }
 
     /// Read a single chunk by its hash, using block cache for solid blocks.
-    fn read_chunk(&mut self, hash: &[u8; 32]) -> io::Result<Vec<u8>> {
+    fn read_chunk(&self, hash: &[u8; 32]) -> io::Result<Vec<u8>> {
         let idx = *self
             .chunk_index
             .get(hash)
@@ -333,17 +375,24 @@ impl BetaReader {
             ));
         }
 
-        if self.block_cache.contains_key(&block_offset) {
+        let cached_block = {
+            let cache = self.cache.lock().unwrap();
+            cache.block_cache.get(&block_offset).cloned()
+        };
+
+        let block_data = if let Some(block) = cached_block {
             self.metrics.record_cache_hit();
+            block
         } else {
             self.metrics.record_cache_miss();
             self.ensure_block_loaded(block_offset)?;
-        }
+            let cache = self.cache.lock().unwrap();
+            cache.block_cache.get(&block_offset).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Block missing from cache after loading")
+            })?
+        };
 
-        // Slice out this chunk from the decompressed block
-        let block_data = &self.block_cache[&block_offset];
         let end = inner_offset + original_size;
-
         if end > block_data.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -352,46 +401,168 @@ impl BetaReader {
         }
 
         self.metrics.record_chunk_read(original_size as u64);
-
         Ok(block_data[inner_offset..end].to_vec())
     }
 
+    /// Read a single chunk by its hash directly into the output slice.
+    fn read_chunk_into(&self, hash: &[u8; 32], out: &mut [u8]) -> io::Result<usize> {
+        let idx = *self
+            .chunk_index
+            .get(hash)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Chunk not found: {}", crate::dedup::hash_to_hex(hash)),
+                )
+            })?;
+
+        let record = &self.manifest.chunk_table[idx];
+        let block_offset = record.offset;
+        let inner_offset = record.inner_offset as usize;
+        let original_size = record.original_size as usize;
+
+        if out.len() < original_size {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Output buffer too small for chunk"));
+        }
+
+        let shm = self.shm_cache.clone();
+        if let Some(shm) = shm {
+            if shm.read_block_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
+                self.metrics.record_cache_hit();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(original_size);
+            }
+            self.metrics.record_cache_miss();
+            self.ensure_block_loaded(block_offset)?;
+            if shm.read_block_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(original_size);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Failed to read chunk from shared memory cache after loading",
+            ));
+        }
+
+        let cached_block = {
+            let cache = self.cache.lock().unwrap();
+            cache.block_cache.get(&block_offset).cloned()
+        };
+
+        let block_data = if let Some(block) = cached_block {
+            self.metrics.record_cache_hit();
+            block
+        } else {
+            self.metrics.record_cache_miss();
+            self.ensure_block_loaded(block_offset)?;
+            let cache = self.cache.lock().unwrap();
+            cache.block_cache.get(&block_offset).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Block missing from cache after loading")
+            })?
+        };
+
+        let end = inner_offset + original_size;
+        if end > block_data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Chunk inner offset out of bounds: {}..{} > {}", inner_offset, end, block_data.len()),
+            ));
+        }
+
+        out[..original_size].copy_from_slice(&block_data[inner_offset..end]);
+        self.metrics.record_chunk_read(original_size as u64);
+        Ok(original_size)
+    }
+
+    /// Read and reconstruct a file from its chunk recipe directly into the output slice.
+    pub fn read_file_into(&self, file_id: &str, out: &mut [u8]) -> io::Result<usize> {
+        // Update current schedule index if the file_id is part of the schedule
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            if !prefetch.schedule.is_empty() {
+                if prefetch.current_idx < prefetch.schedule.len()
+                    && prefetch.schedule[prefetch.current_idx] == file_id
+                {
+                    prefetch.current_idx += 1;
+                    self.advise_next_lookahead_locked(&prefetch);
+                } else if let Some(pos) = prefetch.schedule.iter().position(|x| x == file_id) {
+                    prefetch.current_idx = pos + 1;
+                    self.advise_next_lookahead_locked(&prefetch);
+                }
+            }
+        }
+
+        let idx = *self.file_index.get(file_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
+        })?;
+        let file_record = &self.manifest.files[idx];
+
+        let expected_size = file_record.original_size as usize;
+        if out.len() < expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Output buffer too small: expected {}, got {}", expected_size, out.len()),
+            ));
+        }
+
+        let mut offset = 0;
+        for hash in &file_record.chunks {
+            let chunk_idx = *self.chunk_index.get(hash).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Chunk index lookup failed")
+            })?;
+            let chunk_size = self.manifest.chunk_table[chunk_idx].original_size as usize;
+            self.read_chunk_into(hash, &mut out[offset..offset + chunk_size])?;
+            offset += chunk_size;
+        }
+
+        self.metrics.record_file_read();
+        Ok(expected_size)
+    }
+
     /// Prefetch blocks for upcoming file IDs.
-    pub fn prefetch_schedule(&mut self, upcoming_file_ids: &[&str]) {
+    pub fn prefetch_schedule(&self, upcoming_file_ids: &[&str]) {
         let offsets = self.next_block_offsets(upcoming_file_ids, upcoming_file_ids.len());
         for offset in offsets {
             let _ = self.ensure_block_loaded(offset);
         }
     }
 
-    pub fn set_prefetch_schedule(&mut self, schedule: Vec<String>) {
-        self.prefetch_schedule = schedule;
-        self.current_schedule_idx = 0;
-        self.prefetching_offsets.clear();
+    pub fn set_prefetch_schedule(&self, schedule: Vec<String>) {
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            prefetch.schedule = schedule;
+            prefetch.current_idx = 0;
+            prefetch.prefetching_offsets.clear();
+            self.advise_next_lookahead_locked(&prefetch);
+        }
     }
 
-    pub fn set_prefetch_lookahead(&mut self, lookahead: usize) {
-        self.prefetch_lookahead = lookahead;
+    pub fn set_prefetch_lookahead(&self, lookahead: usize) {
+        self.prefetch_lookahead.store(lookahead, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the next block offset to prefetch, if any, within the lookahead window.
-    pub fn next_prefetch_offset(&mut self) -> Option<u64> {
-        let start = self.current_schedule_idx;
-        let end = std::cmp::min(start + self.prefetch_lookahead, self.prefetch_schedule.len());
+    pub fn next_prefetch_offset(&self) -> Option<u64> {
+        let mut prefetch = self.prefetch.lock().unwrap();
+        let start = prefetch.current_idx;
+        let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
+        let end = std::cmp::min(start + lookahead, prefetch.schedule.len());
         
         for idx in start..end {
-            let file_id = &self.prefetch_schedule[idx];
-            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+            let file_id = &prefetch.schedule[idx];
+            if let Some(&idx) = self.file_index.get(file_id) {
+                let file_record = &self.manifest.files[idx];
                 for chunk_hash in &file_record.chunks {
                     if let Some(&idx) = self.chunk_index.get(chunk_hash) {
                         let offset = self.manifest.chunk_table[idx].offset;
                         let is_cached = if let Some(ref shm) = self.shm_cache {
                             shm.contains(offset)
                         } else {
-                            self.block_cache.contains_key(&offset)
+                            let cache = self.cache.lock().unwrap();
+                            cache.block_cache.contains_key(&offset)
                         };
-                        if !is_cached && !self.prefetching_offsets.contains(&offset) {
-                            self.prefetching_offsets.insert(offset);
+                        if !is_cached && !prefetch.prefetching_offsets.contains(&offset) {
+                            prefetch.prefetching_offsets.insert(offset);
                             return Some(offset);
                         }
                     }
@@ -401,8 +572,9 @@ impl BetaReader {
         None
     }
 
-    pub fn cancel_prefetch(&mut self, offset: u64) {
-        self.prefetching_offsets.remove(&offset);
+    pub fn cancel_prefetch(&self, offset: u64) {
+        let mut prefetch = self.prefetch.lock().unwrap();
+        prefetch.prefetching_offsets.remove(&offset);
     }
 
     pub fn get_block_info_and_compressed_data(&self, block_offset: u64) -> io::Result<(Vec<u8>, u32, bool)> {
@@ -431,7 +603,7 @@ impl BetaReader {
     }
 
     pub fn get_decryption_key_and_dict(&self) -> (Option<[u8; 32]>, Option<Vec<u8>>) {
-        (self.decryption_key, self.dictionary.clone())
+        (*self.decryption_key.read().unwrap(), self.dictionary.clone())
     }
 
     pub fn decompress_block_data(
@@ -471,22 +643,67 @@ impl BetaReader {
         Ok(decompressed)
     }
 
-    pub fn insert_prefetched_block(&mut self, offset: u64, decompressed: Vec<u8>) {
-        self.prefetching_offsets.remove(&offset);
+    pub fn insert_prefetched_block(&self, offset: u64, decompressed: Vec<u8>) {
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            prefetch.prefetching_offsets.remove(&offset);
+        }
         
         if let Some(ref shm) = self.shm_cache {
             shm.write_block(offset, &decompressed);
         } else {
+            let mut cache = self.cache.lock().unwrap();
             // Evict oldest block if cache is full
-            if self.block_cache.len() >= MAX_CACHED_BLOCKS
-                && let Some(oldest_offset) = self.block_cache_order.first().copied() {
-                    self.block_cache.remove(&oldest_offset);
-                    self.block_cache_order.remove(0);
+            if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
+                if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
+                    cache.block_cache.remove(&oldest_offset);
+                    cache.block_cache_order.remove(0);
                 }
+            }
 
-            self.block_cache_order.push(offset);
-            self.block_cache.insert(offset, decompressed);
+            cache.block_cache_order.push(offset);
+            cache.block_cache.insert(offset, Arc::new(decompressed));
         }
+    }
+
+    fn advise_willneed(&self, offset: u64, size: usize) {
+        #[cfg(target_family = "unix")]
+        {
+            let end = offset as usize + size;
+            if end <= self.mmap.len() {
+                unsafe {
+                    let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                    if page_size > 0 {
+                        let aligned_offset = (offset as usize / page_size) * page_size;
+                        let aligned_ptr = self.mmap.as_ptr().add(aligned_offset) as *mut libc::c_void;
+                        let aligned_size = ((offset as usize + size - aligned_offset + page_size - 1) / page_size) * page_size;
+                        libc::madvise(aligned_ptr, aligned_size, libc::MADV_WILLNEED);
+                    }
+                }
+            }
+        }
+    }
+
+    fn advise_next_lookahead_locked(&self, prefetch: &PrefetchInner) {
+        if prefetch.schedule.is_empty() {
+            return;
+        }
+        let start = prefetch.current_idx;
+        let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
+        let end = std::cmp::min(start + lookahead, prefetch.schedule.len());
+        let schedule_refs: Vec<&str> = prefetch.schedule[start..end].iter().map(|s| s.as_str()).collect();
+        let upcoming_offsets = self.next_block_offsets(&schedule_refs, lookahead);
+        for offset in upcoming_offsets {
+            if let Some(c) = self.manifest.chunk_table.iter().find(|c| c.offset == offset) {
+                let size = c.compressed_size as usize;
+                self.advise_willneed(offset, size);
+            }
+        }
+    }
+
+    fn advise_next_lookahead(&self) {
+        let prefetch = self.prefetch.lock().unwrap();
+        self.advise_next_lookahead_locked(&prefetch);
     }
 }
 
@@ -701,17 +918,17 @@ mod tests {
         }
         writer.save(&dir).unwrap();
 
-        let mut reader = BetaReader::open(&dir).unwrap();
+        let reader = BetaReader::open(&dir).unwrap();
         
         // Before prefetching, block cache should be empty
-        assert_eq!(reader.block_cache.len(), 0);
+        assert_eq!(reader.cache.lock().unwrap().block_cache.len(), 0);
 
         // Prefetch files 2, 5, 8
         let upcoming = vec!["file_2.bin", "file_5.bin", "file_8.bin"];
         reader.prefetch_schedule(&upcoming);
 
         // After prefetching, some blocks should be in the cache
-        assert!(reader.block_cache.len() > 0, "Block cache should have prefetched blocks loaded");
+        assert!(reader.cache.lock().unwrap().block_cache.len() > 0, "Block cache should have prefetched blocks loaded");
 
         // Verify we can read files normally (hits cache)
         let content_2 = reader.read_file("file_2.bin").unwrap();

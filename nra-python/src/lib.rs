@@ -92,7 +92,7 @@ impl Archive {
 /// Supports reading CDC-deduplicated and Solid-compressed archives.
 #[pyclass]
 pub struct BetaArchive {
-    inner: Arc<Mutex<BetaReader>>,
+    inner: Arc<BetaReader>,
 }
 
 #[pymethods]
@@ -102,16 +102,12 @@ impl BetaArchive {
         let reader = BetaReader::open(path)
             .map_err(|e| PyIOError::new_err(format!("Failed to open BETA archive: {}", e)))?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(reader)),
+            inner: Arc::new(reader),
         })
     }
 
     pub fn file_ids(&self) -> PyResult<Vec<String>> {
-        let reader = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Poisoned lock"))?;
-        Ok(reader
+        Ok(self.inner
             .file_ids()
             .iter()
             .map(|s| s.to_string())
@@ -119,34 +115,21 @@ impl BetaArchive {
     }
 
     pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
-        let mut reader = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Poisoned lock"))?;
-        match reader.read_file(file_id) {
-            Ok(data) => {
-                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
-                Ok(py_bytes.into())
-            }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    Err(PyKeyError::new_err(format!(
-                        "File '{}' not found in BETA archive",
-                        file_id
-                    )))
-                } else {
-                    Err(PyIOError::new_err(format!("Failed to read file: {}", e)))
-                }
-            }
-        }
+        let size = self.inner.file_size(file_id).ok_or_else(|| {
+            PyKeyError::new_err(format!("File '{}' not found in BETA archive", file_id))
+        })? as usize;
+
+        let py_bytes = pyo3::types::PyBytes::new_bound_with(py, size, |buf| {
+            self.inner.read_file_into(file_id, buf).map_err(|e| {
+                PyErr::new::<PyIOError, _>(format!("Failed to read file: {}", e))
+            })?;
+            Ok::<(), PyErr>(())
+        })?;
+        Ok(py_bytes.into())
     }
 
     pub fn len(&self) -> PyResult<usize> {
-        let reader = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Poisoned lock"))?;
-        Ok(reader.manifest().summary.total_files as usize)
+        Ok(self.inner.manifest().summary.total_files as usize)
     }
 
     pub fn __len__(&self) -> PyResult<usize> {
@@ -163,13 +146,7 @@ impl BetaArchive {
         let inner = self.inner.clone();
         
         // 1. Store schedule in the reader
-        {
-            if let Ok(mut reader) = inner.lock() {
-                reader.set_prefetch_schedule(upcoming_file_ids);
-            } else {
-                return;
-            }
-        }
+        inner.set_prefetch_schedule(upcoming_file_ids);
 
         // 2. Spawn background worker thread
         std::thread::spawn(move || {
@@ -179,38 +156,30 @@ impl BetaArchive {
                     break;
                 }
 
-                // 2a. Get the next block offset to prefetch and compressed data/info under lock
-                let prefetch_job = {
-                    let Ok(mut reader) = inner.lock() else { break; };
-                    if let Some(offset) = reader.next_prefetch_offset() {
-                        match reader.get_block_info_and_compressed_data(offset) {
-                            Ok((compressed, crc, encrypted)) => {
-                                let (key, dict) = reader.get_decryption_key_and_dict();
-                                Some((offset, compressed, crc, encrypted, key, dict))
-                            }
-                            Err(_) => {
-                                reader.cancel_prefetch(offset);
-                                None
-                            }
+                // 2a. Get the next block offset to prefetch and compressed data/info
+                let prefetch_job = if let Some(offset) = inner.next_prefetch_offset() {
+                    match inner.get_block_info_and_compressed_data(offset) {
+                        Ok((compressed, crc, encrypted)) => {
+                            let (key, dict) = inner.get_decryption_key_and_dict();
+                            Some((offset, compressed, crc, encrypted, key, dict))
                         }
-                    } else {
-                        None
+                        Err(_) => {
+                            inner.cancel_prefetch(offset);
+                            None
+                        }
                     }
+                } else {
+                    None
                 };
 
                 // 2b. If we have a job, decompress outside the lock!
                 if let Some((offset, compressed, crc, encrypted, key, dict)) = prefetch_job {
                     match BetaReader::decompress_block_data(&compressed, crc, encrypted, key, dict.as_deref()) {
                         Ok(decompressed) => {
-                            // Insert decompressed block back into the cache under lock
-                            if let Ok(mut reader) = inner.lock() {
-                                reader.insert_prefetched_block(offset, decompressed);
-                            }
+                            inner.insert_prefetched_block(offset, decompressed);
                         }
                         Err(_) => {
-                            if let Ok(mut reader) = inner.lock() {
-                                reader.cancel_prefetch(offset);
-                            }
+                            inner.cancel_prefetch(offset);
                         }
                     }
                 } else {

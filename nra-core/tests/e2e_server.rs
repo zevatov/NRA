@@ -28,7 +28,7 @@ fn test_stream_writer_full_pipeline() {
     writer.finalize().expect("Failed to finalize stream writer");
 
     // 3. Read using BetaReader
-    let mut reader = BetaReader::open(tmp.path()).expect("Failed to open with BetaReader");
+    let reader = BetaReader::open(tmp.path()).expect("Failed to open with BetaReader");
     let ids = reader.file_ids().to_vec();
 
     // 4. Check number of files
@@ -67,7 +67,7 @@ fn test_dictionary_full_pipeline() {
     writer.save(tmp.path()).expect("Failed to finalize writer");
 
     // 3. Open with BetaReader
-    let mut reader = BetaReader::open(tmp.path()).expect("Failed to open with BetaReader");
+    let reader = BetaReader::open(tmp.path()).expect("Failed to open with BetaReader");
 
     // Verify dictionary was actually recorded in manifest
     assert!(
