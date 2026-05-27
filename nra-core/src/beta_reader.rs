@@ -700,11 +700,6 @@ impl BetaReader {
             }
         }
     }
-
-    fn advise_next_lookahead(&self) {
-        let prefetch = self.prefetch.lock().unwrap();
-        self.advise_next_lookahead_locked(&prefetch);
-    }
 }
 
 #[cfg(test)]
