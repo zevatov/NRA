@@ -50,9 +50,9 @@
 | # | Идея / Технология | Вдохновение | Ожидаемый эффект | Статус |
 | :--- | :--- | :--- | :--- | :--- |
 | 11 | **Zero-Parse Flat Binary Manifest** | Apache Arrow / LMDB | Cold start **-90%**, поиск O(1) | `[ ] НЕ НАЧАТО` |
-| 12 | **Lock-Free MVCC Reader** | LMDB CoW / PostgreSQL | Throughput **+30-100%** | `[ ] НЕ НАЧАТО` |
-| 13 | **madvise Precognition** | Нейронаука (предсказательное кодирование) | TLB misses **-97%**, throughput **+14-25%** | `[ ] НЕ НАЧАТО` |
-| 14 | **Photon Pipeline (Zero-Copy)** | Физика (фотон без массы) | RAM **-66%**, throughput **+20-40%** | `[ ] НЕ НАЧАТО` |
+| 12 | **Lock-Free MVCC Reader** | LMDB CoW / PostgreSQL | Throughput **+30-100%** | `[x] ВЫПОЛНЕНО (v2.0)` |
+| 13 | **madvise Precognition** | Нейронаука (предсказательное кодирование) | TLB misses **-97%**, throughput **+14-25%** | `[x] ВЫПОЛНЕНО (v2.0)` |
+| 14 | **Photon Pipeline (Zero-Copy)** | Физика (фотон без массы) | RAM **-66%**, throughput **+20-40%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 15 | **DNA Codon Packing** | Генетика (оперонная группировка) | Ratio **+15-30%**, CPU **-30-50%** | `[ ] НЕ НАЧАТО` |
 | 16 | **Gravitational Lensing Layout** | Астрофизика (гравитац. линзирование) | Cache hits **+30-60%** при shuffle | `[ ] НЕ НАЧАТО` |
 | 17 | **Quantum Superposition Buffer** | Квантовая механика (суперпозиция) | Cache hit rate **>98%**, I/O Wait **→ 0** | `[ ] НЕ НАЧАТО` |
