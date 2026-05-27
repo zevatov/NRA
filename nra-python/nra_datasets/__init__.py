@@ -2,7 +2,7 @@
 HuggingFace and PyTorch Datasets integration for Neural Ready Archive (NRA).
 """
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 

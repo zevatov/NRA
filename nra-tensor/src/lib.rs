@@ -129,23 +129,223 @@ impl MmapTensorReader {
     }
 }
 
-/// NVIDIA GPUDirect Storage (GDS) / kvikio integration stub.
-/// To be implemented for AWS/Lambda Labs Enterprise instances.
+/// NVIDIA GPUDirect Storage (GDS) / kvik-rs integration.
 ///
-/// When available, this module will provide:
-/// - Direct NVMe → GPU VRAM transfers via PCIe (bypassing CPU RAM entirely)
-/// - Requires: Linux, NVIDIA datacenter GPUs (A100/H100), MLNX_OFED drivers
+/// On Linux: Uses the `kvik-rs` crate to perform GPUDirect DMA transfers from NVMe storage
+/// directly into GPU VRAM (cuFile), bypassing the CPU Host memory.
 ///
-/// See STARTUP_ROADMAP.md §2 "Enterprise: GPU Direct Storage" for roadmap.
+/// On macOS and other platforms: Fallbacks transparently to `MmapTensorReader` (Unified Memory),
+/// emulating the target device loading.
 pub mod gpudirect {
-    pub struct GpuDirectStorage;
+    use super::{TensorInfo, MmapTensorReader};
+    #[cfg(target_os = "linux")]
+    use serde::Deserialize;
+    use std::path::Path;
 
-    impl GpuDirectStorage {
-        pub fn load_tensor_to_vram(_nvme_offset: u64, _size: usize, _gpu_addr: usize) {
-            unimplemented!(
-                "GPUDirect Storage requires Linux, NVIDIA Datacenter GPUs (A100/H100), \
-                 and specific NVMe drivers. See STARTUP_ROADMAP.md for Enterprise availability."
-            );
+    #[derive(Deserialize, Debug)]
+    #[cfg(target_os = "linux")]
+    struct SafeTensorHeaderEntry {
+        dtype: String,
+        shape: Vec<usize>,
+        data_offsets: (usize, usize),
+    }
+
+    #[cfg(target_os = "linux")]
+    pub struct GdsReader {
+        handle: kvik_rs::FileHandle,
+        tensor_offsets: std::collections::HashMap<String, TensorInfo>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl GdsReader {
+        pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+            let handle = kvik_rs::FileHandle::open(
+                path.as_ref(),
+                "r",
+                0o644,
+                kvik_rs::CompatMode::Auto,
+            )?;
+
+            // 1. Read the first 8 bytes (header size)
+            let mut size_buf = [0u8; 8];
+            handle.read_host(&mut size_buf, 0)?;
+            let header_size = u64::from_le_bytes(size_buf) as usize;
+
+            // 2. Read the JSON header
+            let mut header_buf = vec![0u8; header_size];
+            handle.read_host(&mut header_buf, 8)?;
+
+            // 3. Parse JSON
+            let header_map: std::collections::HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Failed to parse JSON: {}", e)))?;
+
+            let mut tensor_offsets = std::collections::HashMap::new();
+            let data_start_offset = 8 + header_size;
+
+            for (name, val) in header_map {
+                if name == "__metadata__" {
+                    continue;
+                }
+                let entry: SafeTensorHeaderEntry = serde_json::from_value(val)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Failed to parse tensor entry: {}", e)))?;
+
+                let offset = data_start_offset + entry.data_offsets.0;
+                let length = entry.data_offsets.1 - entry.data_offsets.0;
+
+                tensor_offsets.insert(
+                    name.clone(),
+                    TensorInfo {
+                        name,
+                        shape: entry.shape,
+                        dtype: entry.dtype,
+                        data_offset: (offset, length),
+                    },
+                );
+            }
+
+            Ok(Self {
+                handle,
+                tensor_offsets,
+            })
         }
+
+        pub fn inspect(&self) -> Vec<&TensorInfo> {
+            self.tensor_offsets.values().collect()
+        }
+
+        pub fn len(&self) -> usize {
+            self.tensor_offsets.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.tensor_offsets.is_empty()
+        }
+
+        /// Read tensor data directly from file into GPU memory (VRAM) using GPUDirect Storage.
+        ///
+        /// # Safety
+        ///
+        /// `gpu_ptr` must point to a valid GPU device memory buffer of at least the tensor's size in bytes.
+        pub unsafe fn read_tensor_to_device(&self, name: &str, gpu_ptr: *mut std::ffi::c_void, dev_offset: u64) -> std::io::Result<usize> {
+            let info = self.tensor_offsets.get(name).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Tensor '{}' not found", name),
+                )
+            })?;
+
+            let (file_offset, length) = info.data_offset;
+
+            // Cast raw pointer to generic mutable reference to satisfy kvik-rs signature
+            let dev_ref = unsafe { &mut *(gpu_ptr as *mut u8) };
+            self.handle.read(dev_ref, length, file_offset as u64, dev_offset)?;
+
+            Ok(length)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub struct GdsReader {
+        mmap_reader: MmapTensorReader,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl GdsReader {
+        pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+            let mmap_reader = MmapTensorReader::open(path)?;
+            Ok(Self { mmap_reader })
+        }
+
+        pub fn inspect(&self) -> Vec<&TensorInfo> {
+            self.mmap_reader.inspect()
+        }
+
+        pub fn len(&self) -> usize {
+            self.mmap_reader.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.mmap_reader.is_empty()
+        }
+
+        /// Emulate direct DMA to device by copying file bytes into target memory pointer.
+        ///
+        /// # Safety
+        ///
+        /// `gpu_ptr` must point to a memory buffer (e.g. host allocation in tests) of at least the tensor's size in bytes.
+        pub unsafe fn read_tensor_to_device(&self, name: &str, gpu_ptr: *mut std::ffi::c_void, dev_offset: u64) -> std::io::Result<usize> {
+            let bytes = self.mmap_reader.get_tensor_bytes(name)?;
+            let len = bytes.len();
+
+            let dest = unsafe { (gpu_ptr as *mut u8).add(dev_offset as usize) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, len);
+            }
+
+            Ok(len)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpudirect::GdsReader;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_gds_reader_fallback() {
+        let dir = std::env::temp_dir().join("nra_tensor_gds_test.safetensors");
+
+        // 1. Create a dummy SafeTensors file
+        let data1 = vec![1u8, 2, 3, 4];
+        let data2 = vec![5u8, 6, 7, 8, 9, 10, 11, 12];
+        
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "tensor_a".to_string(),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U8,
+                vec![4],
+                &data1,
+            ).unwrap(),
+        );
+        tensors.insert(
+            "tensor_b".to_string(),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U8,
+                vec![8],
+                &data2,
+            ).unwrap(),
+        );
+
+        let serialized = safetensors::tensor::serialize(&tensors, &None).unwrap();
+        std::fs::write(&dir, serialized).unwrap();
+
+        // 2. Open via GdsReader
+        let reader = GdsReader::open(&dir).unwrap();
+        assert_eq!(reader.len(), 2);
+
+        // 3. Inspect metadata
+        let infos = reader.inspect();
+        assert_eq!(infos.len(), 2);
+
+        // Verify shape
+        let info_a = infos.iter().find(|i| i.name == "tensor_a").unwrap();
+        assert_eq!(info_a.shape, vec![4]);
+        
+        // 4. Emulate reading to "device" using a CPU buffer acting as GPU pointer
+        let mut dest_buffer = vec![0u8; 8];
+        unsafe {
+            let gpu_ptr = dest_buffer.as_mut_ptr() as *mut std::ffi::c_void;
+            let read_bytes = reader.read_tensor_to_device("tensor_a", gpu_ptr, 0).unwrap();
+            assert_eq!(read_bytes, 4);
+            assert_eq!(&dest_buffer[0..4], &[1u8, 2, 3, 4]);
+
+            let read_bytes_b = reader.read_tensor_to_device("tensor_b", gpu_ptr, 0).unwrap();
+            assert_eq!(read_bytes_b, 8);
+            assert_eq!(&dest_buffer, &[5u8, 6, 7, 8, 9, 10, 11, 12]);
+        }
+
+        std::fs::remove_file(&dir).ok();
     }
 }

@@ -42,8 +42,8 @@ pub struct AsyncBetaReader<R: AsyncRandomAccess> {
     #[allow(dead_code)]
     header: NraHeader,
     manifest: BetaManifest,
-    /// Fast lookup: chunk hash (hex) → index into chunk_table
-    chunk_index: HashMap<String, usize>,
+    /// Fast lookup: chunk hash → index into chunk_table
+    chunk_index: HashMap<[u8; 32], usize>,
     /// Thread-safe block cache using single-flight pattern (OnceCell).
     /// Prevents the Thundering Herd problem: if 10 tasks request the same
     /// block concurrently, only the first one fetches it; the rest await.
@@ -101,11 +101,11 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             None
         };
 
-        let chunk_index: HashMap<String, usize> = manifest
+        let chunk_index: HashMap<[u8; 32], usize> = manifest
             .chunk_table
             .iter()
             .enumerate()
-            .map(|(i, c)| (c.hash.clone(), i))
+            .map(|(i, c)| (c.hash, i))
             .collect();
 
         Ok(Self {
@@ -288,14 +288,14 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     /// problem: if N tasks request chunks from the same block concurrently,
     /// only the first one performs the HTTP fetch + Zstd decompression.
     /// The remaining N-1 tasks await the same OnceCell future.
-    async fn read_chunk(&self, hash_hex: &str) -> io::Result<Vec<u8>> {
+    async fn read_chunk(&self, chunk_hash: &[u8; 32]) -> io::Result<Vec<u8>> {
         let idx = *self
             .chunk_index
-            .get(hash_hex)
+            .get(chunk_hash)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("Chunk not found: {}", hash_hex),
+                    format!("Chunk not found: {:?}", chunk_hash),
                 )
             })?;
 

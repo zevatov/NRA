@@ -7,7 +7,7 @@
 //! 5. Each chunk is addressable by (block_offset, inner_offset, size)
 
 use crate::checksum::calc_crc32;
-use crate::dedup::{hash_to_hex, ChunkStore, FileRecipe};
+use crate::dedup::{ChunkStore, FileRecipe};
 use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::{BetaChunkRecord, BetaFileRecord, BetaManifest};
 use std::fs::File;
@@ -214,7 +214,7 @@ impl BetaWriter {
             manifest.files.push(BetaFileRecord {
                 id: recipe.file_id.clone(),
                 original_size: recipe.original_size,
-                chunks: recipe.chunk_hashes.iter().map(hash_to_hex).collect(),
+                chunks: recipe.chunk_hashes.clone(),
             });
         }
 
@@ -238,7 +238,7 @@ impl BetaWriter {
             let (block_idx, inner_offset) = chunk_meta[ci];
             let block = &compressed_blocks[block_idx];
             manifest.chunk_table.push(BetaChunkRecord {
-                hash: hash_to_hex(hash),
+                hash: **hash,
                 offset: 0, // placeholder — set during stabilization
                 compressed_size: block.data.len() as u64,
                 original_size: raw_data.len() as u64,
@@ -290,9 +290,17 @@ impl BetaWriter {
             writer.write_all(&padding)?;
         }
 
+        let mut current_pos = data_section_offset;
         for block in &compressed_blocks {
+            let aligned_pos = (current_pos + 4095) & !4095;
+            let block_padding = aligned_pos - current_pos;
+            if block_padding > 0 {
+                let padding = vec![0u8; block_padding as usize];
+                writer.write_all(&padding)?;
+            }
             writer.write_all(&block.data)?;
             self.metrics.record_bytes_written(block.data.len());
+            current_pos = aligned_pos + block.data.len() as u64;
         }
         writer.flush()?;
         
@@ -322,6 +330,7 @@ fn stabilize_beta_offsets(
         let mut block_offsets = vec![0u64; block_sizes.len()];
         let mut offset = data_start;
         for (i, &size) in block_sizes.iter().enumerate() {
+            offset = (offset + 4095) & !4095;
             block_offsets[i] = offset;
             offset += size;
         }

@@ -8,30 +8,129 @@ pub enum Compression {
     Lz4 = 2,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingSpace {
     pub id: String,
     pub model_uri: String,
     pub dimension: u16,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FileVector {
     pub space_id: String,
     pub data: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {
     pub id: String,
     pub offset: u64,
-    #[serde(default)]
     pub inner_offset: u64, // Used for Chunked Solid Compression. 0 for Speed mode.
     pub compressed_size: u64,
     pub original_size: u64,
     pub crc32: u32,
     pub compression: Compression,
     pub vectors: Vec<FileVector>,
+}
+
+impl Serialize for FileRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        (
+            &self.id,
+            self.offset,
+            self.inner_offset,
+            self.compressed_size,
+            self.original_size,
+            self.crc32,
+            self.compression,
+            &self.vectors,
+        ).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FileRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FileRecordVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FileRecordVisitor {
+            type Value = FileRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("struct FileRecord as sequence or map")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let id = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let offset = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let inner_offset = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let compressed_size = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                let original_size = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                let crc32 = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                let compression = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                let vectors = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
+
+                Ok(FileRecord {
+                    id,
+                    offset,
+                    inner_offset,
+                    compressed_size,
+                    original_size,
+                    crc32,
+                    compression,
+                    vectors,
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                struct Helper {
+                    id: String,
+                    offset: u64,
+                    #[serde(default)]
+                    inner_offset: u64,
+                    compressed_size: u64,
+                    original_size: u64,
+                    crc32: u32,
+                    compression: Compression,
+                    #[serde(default)]
+                    vectors: Vec<FileVector>,
+                }
+                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(FileRecord {
+                    id: helper.id,
+                    offset: helper.offset,
+                    inner_offset: helper.inner_offset,
+                    compressed_size: helper.compressed_size,
+                    original_size: helper.original_size,
+                    crc32: helper.crc32,
+                    compression: helper.compression,
+                    vectors: helper.vectors,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(FileRecordVisitor)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -199,10 +298,10 @@ impl_manifest_serde!(Manifest);
 // ============================================================
 
 /// A unique chunk stored in the archive's data section.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BetaChunkRecord {
-    /// BLAKE3 hash of the chunk (hex-encoded, 64 chars)
-    pub hash: String,
+    /// BLAKE3 hash of the chunk
+    pub hash: [u8; 32],
     /// Absolute byte offset of the compressed block in the archive
     pub offset: u64,
     /// Size of the compressed block data (shared by all chunks in the same block)
@@ -210,21 +309,175 @@ pub struct BetaChunkRecord {
     /// Size of the original (uncompressed) chunk data
     pub original_size: u64,
     /// Offset of this chunk within the decompressed block
-    #[serde(default)]
     pub inner_offset: u64,
     /// CRC32 of the compressed block data (for integrity verification)
     pub crc32: u32,
 }
 
+impl Serialize for BetaChunkRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        (
+            &self.hash,
+            self.offset,
+            self.compressed_size,
+            self.original_size,
+            self.inner_offset,
+            self.crc32,
+        ).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BetaChunkRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BetaChunkRecordVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BetaChunkRecordVisitor {
+            type Value = BetaChunkRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("struct BetaChunkRecord as sequence or map")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let hash = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let offset = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let compressed_size = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let original_size = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                let inner_offset = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                let crc32 = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+
+                Ok(BetaChunkRecord {
+                    hash,
+                    offset,
+                    compressed_size,
+                    original_size,
+                    inner_offset,
+                    crc32,
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                struct Helper {
+                    hash: [u8; 32],
+                    offset: u64,
+                    compressed_size: u64,
+                    original_size: u64,
+                    #[serde(default)]
+                    inner_offset: u64,
+                    crc32: u32,
+                }
+                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(BetaChunkRecord {
+                    hash: helper.hash,
+                    offset: helper.offset,
+                    compressed_size: helper.compressed_size,
+                    original_size: helper.original_size,
+                    inner_offset: helper.inner_offset,
+                    crc32: helper.crc32,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(BetaChunkRecordVisitor)
+    }
+}
+
 /// A file described as a "recipe" of chunk references.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BetaFileRecord {
     /// File identifier (e.g., "sample_00001.png")
     pub id: String,
     /// Total original (uncompressed) size of the file
     pub original_size: u64,
     /// Ordered list of chunk hashes that compose this file
-    pub chunks: Vec<String>,
+    pub chunks: Vec<[u8; 32]>,
+}
+
+impl Serialize for BetaFileRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        (
+            &self.id,
+            self.original_size,
+            &self.chunks,
+        ).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BetaFileRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BetaFileRecordVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BetaFileRecordVisitor {
+            type Value = BetaFileRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("struct BetaFileRecord as sequence or map")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let id = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let original_size = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let chunks = seq.next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+
+                Ok(BetaFileRecord {
+                    id,
+                    original_size,
+                    chunks,
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                struct Helper {
+                    id: String,
+                    original_size: u64,
+                    chunks: Vec<[u8; 32]>,
+                }
+                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(BetaFileRecord {
+                    id: helper.id,
+                    original_size: helper.original_size,
+                    chunks: helper.chunks,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(BetaFileRecordVisitor)
+    }
 }
 
 /// BETA Manifest: stores chunk table + file recipes.
@@ -366,8 +619,10 @@ mod tests {
         m.summary.total_stored_bytes = 400_000;
 
         for i in 0..500u64 {
+            let mut hash = [0u8; 32];
+            hash[24..32].copy_from_slice(&i.to_be_bytes());
             m.chunk_table.push(BetaChunkRecord {
-                hash: format!("{:064x}", i),
+                hash,
                 offset: 32 + i * 4096,
                 compressed_size: 3800,
                 original_size: 4096,
@@ -380,7 +635,11 @@ mod tests {
             m.files.push(BetaFileRecord {
                 id: format!("sample_{:05}.png", i),
                 original_size: 20480,
-                chunks: (i * 5..(i + 1) * 5).map(|c| format!("{:064x}", c)).collect(),
+                chunks: (i * 5..(i + 1) * 5).map(|c| {
+                    let mut hash = [0u8; 32];
+                    hash[24..32].copy_from_slice(&c.to_be_bytes());
+                    hash
+                }).collect(),
             });
         }
 
@@ -400,7 +659,9 @@ mod tests {
         assert_eq!(deserialized.summary.total_files, 100);
         assert_eq!(deserialized.chunk_table.len(), 500);
         assert_eq!(deserialized.files.len(), 100);
-        assert_eq!(deserialized.chunk_table[0].hash, format!("{:064x}", 0u64));
+        let mut expected_hash = [0u8; 32];
+        expected_hash[24..32].copy_from_slice(&0u64.to_be_bytes());
+        assert_eq!(deserialized.chunk_table[0].hash, expected_hash);
         assert_eq!(deserialized.files[99].id, "sample_00099.png");
     }
 
@@ -449,8 +710,11 @@ mod tests {
         let mut offset = 32u64 + 500_000; // after header + manifest
         for i in 0..num_chunks {
             let compressed_size = 50_000 + (i % 100) * 1000; // vary 50-150 KB
+            let val = i.wrapping_mul(0x1234567890ABCDEFu64).wrapping_add(i);
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&val.to_be_bytes());
             m.chunk_table.push(BetaChunkRecord {
-                hash: format!("{:064x}", i.wrapping_mul(0x1234567890ABCDEFu64).wrapping_add(i)),
+                hash,
                 offset,
                 compressed_size,
                 original_size: compressed_size * 2,
@@ -463,10 +727,13 @@ mod tests {
         // Generate file records (2 chunks per file average)
         for i in 0..num_files {
             let num_file_chunks = 1 + (i % 3) as usize; // 1-3 chunks
-            let chunks: Vec<String> = (0..num_file_chunks)
+            let chunks: Vec<[u8; 32]> = (0..num_file_chunks)
                 .map(|c| {
                     let chunk_idx = (i * 2 + c as u64) % num_chunks;
-                    format!("{:064x}", chunk_idx.wrapping_mul(0x1234567890ABCDEFu64).wrapping_add(chunk_idx))
+                    let val = chunk_idx.wrapping_mul(0x1234567890ABCDEFu64).wrapping_add(chunk_idx);
+                    let mut hash = [0u8; 32];
+                    hash[0..8].copy_from_slice(&val.to_be_bytes());
+                    hash
                 })
                 .collect();
             m.files.push(BetaFileRecord {
@@ -554,8 +821,10 @@ mod tests {
         let mut chunk_to_block = Vec::new();
 
         for i in 0..num_chunks {
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&i.to_be_bytes());
             manifest.chunk_table.push(BetaChunkRecord {
-                hash: format!("{:064x}", i),
+                hash,
                 offset: 0, // placeholder
                 compressed_size: block_sizes[(i as usize) / 5],
                 original_size: block_sizes[(i as usize) / 5] * 2,
@@ -566,10 +835,14 @@ mod tests {
         }
 
         for i in 0..500u64 {
+            let mut hash1 = [0u8; 32];
+            hash1[0..8].copy_from_slice(&(i * 2).to_be_bytes());
+            let mut hash2 = [0u8; 32];
+            hash2[0..8].copy_from_slice(&(i * 2 + 1).to_be_bytes());
             manifest.files.push(BetaFileRecord {
                 id: format!("file_{:04}.txt", i),
                 original_size: 50000,
-                chunks: vec![format!("{:064x}", i * 2), format!("{:064x}", i * 2 + 1)],
+                chunks: vec![hash1, hash2],
             });
         }
 

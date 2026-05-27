@@ -196,9 +196,18 @@ impl NraWriter {
         }
 
         // 3. Data blocks
+        let mut current_pos = data_section_offset;
         for block in &self.blocks {
+            let aligned_pos = (current_pos + 4095) & !4095;
+            let block_padding = aligned_pos - current_pos;
+            if block_padding > 0 {
+                let padding = vec![0u8; block_padding as usize];
+                writer.write_all(&padding)?;
+                hasher.update(&padding);
+            }
             writer.write_all(block)?;
             hasher.update(block);
+            current_pos = aligned_pos + block.len() as u64;
         }
 
         // 4. Footer: SHA-256(header+manifest+padding+data) + manifest_crc32 + magic
@@ -227,6 +236,7 @@ impl NraWriter {
             let mut changed = false;
 
             for (block_idx, block) in self.blocks.iter().enumerate() {
+                offset = (offset + 4095) & !4095;
                 let block_size = block.len() as u64;
                 for &file_idx in &self.block_assignments[block_idx] {
                     if self.manifest.files[file_idx].offset != offset {
@@ -347,6 +357,37 @@ mod tests {
             let content = reader.read_file(&id).unwrap();
             assert_eq!(content, format!("Content of file {}", i).as_bytes());
         }
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_block_alignment() {
+        let dir = std::env::temp_dir().join("nra_test_alignment.nra");
+
+        let mut writer = NraWriter::new();
+        writer.set_mode(OptimizationMode::Speed); // This forces separate blocks per file
+        writer.add_file("file1.bin", &[0x11; 5000]).unwrap();
+        writer.add_file("file2.bin", &[0x22; 100]).unwrap();
+        writer.add_file("file3.bin", &[0x33; 9000]).unwrap();
+
+        writer.save(&dir).unwrap();
+
+        let mut reader = NraReader::open(&dir).unwrap();
+        
+        let f1 = reader.get_file_record("file1.bin").unwrap();
+        let f2 = reader.get_file_record("file2.bin").unwrap();
+        let f3 = reader.get_file_record("file3.bin").unwrap();
+
+        // Offsets must be aligned to 4KB (4096)
+        assert_eq!(f1.offset % 4096, 0, "f1 offset must be aligned to 4096: {}", f1.offset);
+        assert_eq!(f2.offset % 4096, 0, "f2 offset must be aligned to 4096: {}", f2.offset);
+        assert_eq!(f3.offset % 4096, 0, "f3 offset must be aligned to 4096: {}", f3.offset);
+
+        // Read and verify
+        assert_eq!(reader.read_file("file1.bin").unwrap(), vec![0x11; 5000]);
+        assert_eq!(reader.read_file("file2.bin").unwrap(), vec![0x22; 100]);
+        assert_eq!(reader.read_file("file3.bin").unwrap(), vec![0x33; 9000]);
 
         std::fs::remove_file(&dir).ok();
     }

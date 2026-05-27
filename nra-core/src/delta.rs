@@ -14,7 +14,7 @@
 use crate::beta_reader::BetaReader;
 use crate::checksum::calc_crc32;
 use crate::codec;
-use crate::dedup::{self, hash_to_hex, ChunkStore};
+use crate::dedup::{self, ChunkStore};
 use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::{BetaChunkRecord, BetaFileRecord};
 use std::collections::HashSet;
@@ -42,10 +42,10 @@ pub fn delta_pack(
     let old_manifest = reader.manifest().clone();
 
     // Build set of known chunk hashes
-    let known_hashes: HashSet<String> = old_manifest
+    let known_hashes: HashSet<[u8; 32]> = old_manifest
         .chunk_table
         .iter()
-        .map(|c| c.hash.clone())
+        .map(|c| c.hash)
         .collect();
 
     // Phase 2: Ingest new files, identify truly new chunks
@@ -71,8 +71,7 @@ pub fn delta_pack(
     // Filter to only chunks not already in the archive
     let mut new_chunks: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     for (hash, data) in store.iter_ordered() {
-        let hex = hash_to_hex(hash);
-        if !known_hashes.contains(&hex) {
+        if !known_hashes.contains(hash) {
             new_chunks.push((*hash, data.to_vec()));
         }
     }
@@ -83,7 +82,7 @@ pub fn delta_pack(
     struct CompressedBlock {
         data: Vec<u8>,
         crc32: u32,
-        entries: Vec<(String, u64, u64)>, // (hash_hex, inner_offset, original_size)
+        entries: Vec<([u8; 32], u64, u64)>, // (hash, inner_offset, original_size)
     }
 
     let mut new_blocks: Vec<CompressedBlock> = Vec::new();
@@ -93,7 +92,7 @@ pub fn delta_pack(
     for (hash, chunk_data) in &new_chunks {
         let inner_offset = raw_buffer.len() as u64;
         raw_buffer.extend_from_slice(chunk_data);
-        entries.push((hash_to_hex(hash), inner_offset, chunk_data.len() as u64));
+        entries.push((*hash, inner_offset, chunk_data.len() as u64));
 
         if raw_buffer.len() >= SOLID_BLOCK_SIZE {
             let compressed = codec::compress(&raw_buffer, codec::Codec::Zstd, 3, None)?;
@@ -152,9 +151,9 @@ pub fn delta_pack(
 
     // Add new chunk records
     for (bi, block) in new_blocks.iter().enumerate() {
-        for (hash_hex, inner_offset, original_size) in &block.entries {
+        for (hash, inner_offset, original_size) in &block.entries {
             merged_manifest.chunk_table.push(BetaChunkRecord {
-                hash: hash_hex.clone(),
+                hash: *hash,
                 offset: block_offsets[bi],
                 compressed_size: block.data.len() as u64,
                 original_size: *original_size,
@@ -169,7 +168,7 @@ pub fn delta_pack(
         merged_manifest.files.push(BetaFileRecord {
             id: recipe.file_id.clone(),
             original_size: recipe.original_size,
-            chunks: recipe.chunk_hashes.iter().map(hash_to_hex).collect(),
+            chunks: recipe.chunk_hashes.clone(),
         });
     }
 

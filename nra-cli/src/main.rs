@@ -601,7 +601,6 @@ fn push_directory(input: &Path, url: &str) -> Result<()> {
 
 fn verify_beta_archive(input: &Path) -> Result<()> {
     use nra_core::beta_reader::BetaReader;
-    use nra_core::dedup::hex_to_hash;
     use std::time::Instant;
 
     println!("🔍 Verifying NRA BETA archive: {}", input.display());
@@ -646,17 +645,12 @@ fn verify_beta_archive(input: &Path) -> Result<()> {
 
     // Phase 2: Validate chunk table hash encoding
     println!("\n   Phase 2: Validating chunk table hashes ({} entries)...", manifest.chunk_table.len());
-    for (i, chunk_record) in manifest.chunk_table.iter().enumerate() {
-        // Verify that every hash in the chunk table is a valid 64-char hex string
-        // that decodes to exactly 32 bytes (BLAKE3 digest size)
-        hex_to_hash(&chunk_record.hash)
-            .map_err(|e| anyhow::anyhow!("❌ Invalid chunk hash at index {}: {}", i, e))?;
-    }
+    // Since hashes are stored as raw [u8; 32] bytes in version 1.6, they are always valid binary digests.
 
     let elapsed = start.elapsed();
     println!("\n✅ VERIFICATION PASSED");
     println!("   {} files OK (CRC32 block integrity + size match)", verified_files);
-    println!("   {} chunk hashes OK (valid BLAKE3 hex)", manifest.chunk_table.len());
+    println!("   {} chunk hashes OK (valid binary BLAKE3)", manifest.chunk_table.len());
     println!("   {:.2} MB verified in {:.2}s", verified_bytes as f64 / 1e6, elapsed.as_secs_f64());
     println!("   Archive is intact and ready for use.");
 

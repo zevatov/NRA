@@ -9,3 +9,8 @@ license.workspace = true
 safetensors = "0.4.5"
 memmap2 = "0.9.5"
 nra-core = { path = "../nra-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kvik-rs = "0.1"

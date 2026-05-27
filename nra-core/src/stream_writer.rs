@@ -15,7 +15,7 @@
 use crate::checksum::calc_crc32;
 use crate::codec::{Codec, compress};
 use crate::crypto;
-use crate::dedup::{hash_to_hex, ChunkStore, FileRecipe};
+use crate::dedup::{ChunkStore, FileRecipe};
 use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::{BetaChunkRecord, BetaFileRecord, BetaManifest};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -129,7 +129,17 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
         }
 
         let crc32 = calc_crc32(&compressed);
-        let offset = HEADER_SIZE as u64 + self.data_bytes_written;
+        let current_pos = HEADER_SIZE as u64 + self.data_bytes_written;
+        let aligned_pos = (current_pos + 4095) & !4095;
+        let block_padding = aligned_pos - current_pos;
+
+        if block_padding > 0 {
+            let padding = vec![0u8; block_padding as usize];
+            self.writer.write_all(&padding)?;
+            self.data_bytes_written += block_padding;
+        }
+
+        let offset = aligned_pos;
 
         self.writer.write_all(&compressed)?;
         self.data_bytes_written += compressed.len() as u64;
@@ -173,11 +183,10 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
         // Emit chunk_table in order
         for (hash, _data) in self.store.iter_ordered() {
             let idx = self.store.chunk_global_index(hash).unwrap_or(0);
-            let hex = hash_to_hex(hash);
             if let Some(&(bi, inner_offset, original_size)) = chunk_lookup.get(&idx) {
                 let block = &self.written_blocks[bi];
                 manifest.chunk_table.push(BetaChunkRecord {
-                    hash: hex,
+                    hash: *hash,
                     offset: block.offset,
                     compressed_size: block.compressed_size,
                     original_size,
@@ -192,7 +201,7 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
             manifest.files.push(BetaFileRecord {
                 id: recipe.file_id.clone(),
                 original_size: recipe.original_size,
-                chunks: recipe.chunk_hashes.iter().map(hash_to_hex).collect(),
+                chunks: recipe.chunk_hashes.clone(),
             });
         }
 

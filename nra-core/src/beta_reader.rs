@@ -8,17 +8,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use memmap2::Mmap;
 use crate::crypto;
 use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::shm_cache::ShmBlockCache;
 
 pub struct BetaReader {
     mmap: Mmap,
     #[allow(dead_code)]
     header: NraHeader,
     manifest: BetaManifest,
-    /// Fast lookup: chunk hash (hex) → index into chunk_table
-    chunk_index: HashMap<String, usize>,
+    /// Fast lookup: chunk hash → index into chunk_table
+    chunk_index: HashMap<[u8; 32], usize>,
     /// Bounded cache of decompressed blocks: block_offset → decompressed data.
     /// Limited to MAX_CACHED_BLOCKS entries to prevent OOM on large archives.
     block_cache: HashMap<u64, Vec<u8>>,
@@ -33,6 +35,7 @@ pub struct BetaReader {
     current_schedule_idx: usize,
     prefetch_lookahead: usize,
     prefetching_offsets: HashSet<u64>,
+    shm_cache: Option<Arc<ShmBlockCache>>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -41,7 +44,7 @@ const MAX_CACHED_BLOCKS: usize = 64;
 
 impl BetaReader {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+        let mut file = File::open(path.as_ref())?;
 
         let mut header_buf = [0u8; HEADER_SIZE];
         file.read_exact(&mut header_buf)?;
@@ -54,11 +57,11 @@ impl BetaReader {
 
         let manifest = BetaManifest::deserialize(&manifest_buf)?;
 
-        let chunk_index: HashMap<String, usize> = manifest
+        let chunk_index: HashMap<[u8; 32], usize> = manifest
             .chunk_table
             .iter()
             .enumerate()
-            .map(|(i, c)| (c.hash.clone(), i))
+            .map(|(i, c)| (c.hash, i))
             .collect();
 
         let mmap = unsafe { Mmap::map(&file)? };
@@ -85,6 +88,28 @@ impl BetaReader {
             ));
         }
 
+        let path_buf = std::fs::canonicalize(path.as_ref())
+            .unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let path_str = path_buf.to_string_lossy();
+        let hash_str = blake3::hash(path_str.as_bytes()).to_hex();
+        let shm_name = format!("nra_shm_{}", hash_str);
+
+        let use_shm = std::env::var("NRA_SHM_CACHE")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+
+        let shm_cache = if use_shm {
+            match ShmBlockCache::open(&shm_name) {
+                Ok(cache) => Some(Arc::new(cache)),
+                Err(e) => {
+                    eprintln!("⚠️ Warning: Failed to open Shared Memory Block Cache: {}. Falling back to process-local cache.", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             mmap,
             header,
@@ -100,6 +125,7 @@ impl BetaReader {
             current_schedule_idx: 0,
             prefetch_lookahead: 16,
             prefetching_offsets: HashSet::new(),
+            shm_cache,
         })
     }
 
@@ -151,8 +177,8 @@ impl BetaReader {
 
         let mut result = Vec::with_capacity(expected_size);
 
-        for hash_hex in &chunk_hashes {
-            let chunk_data = self.read_chunk(hash_hex)?;
+        for hash in &chunk_hashes {
+            let chunk_data = self.read_chunk(hash)?;
             result.extend_from_slice(&chunk_data);
         }
 
@@ -196,6 +222,11 @@ impl BetaReader {
     pub fn ensure_block_loaded(&mut self, block_offset: u64) -> io::Result<()> {
         if self.block_cache.contains_key(&block_offset) {
             return Ok(());
+        }
+        if let Some(ref shm) = self.shm_cache {
+            if shm.contains(block_offset) {
+                return Ok(());
+            }
         }
 
         // Find any chunk record that belongs to this block to get compressed_size and crc32.
@@ -249,28 +280,32 @@ impl BetaReader {
             self.dictionary.as_deref()
         )?;
 
-        // Evict oldest block if cache is full
-        if self.block_cache.len() >= MAX_CACHED_BLOCKS
-            && let Some(oldest_offset) = self.block_cache_order.first().copied() {
-                self.block_cache.remove(&oldest_offset);
-                self.block_cache_order.remove(0);
-            }
+        if let Some(ref shm) = self.shm_cache {
+            shm.write_block(block_offset, &decompressed);
+        } else {
+            // Evict oldest block if cache is full
+            if self.block_cache.len() >= MAX_CACHED_BLOCKS
+                && let Some(oldest_offset) = self.block_cache_order.first().copied() {
+                    self.block_cache.remove(&oldest_offset);
+                    self.block_cache_order.remove(0);
+                }
 
-        self.block_cache_order.push(block_offset);
-        self.block_cache.insert(block_offset, decompressed);
+            self.block_cache_order.push(block_offset);
+            self.block_cache.insert(block_offset, decompressed);
+        }
 
         Ok(())
     }
 
     /// Read a single chunk by its hash, using block cache for solid blocks.
-    fn read_chunk(&mut self, hash_hex: &str) -> io::Result<Vec<u8>> {
+    fn read_chunk(&mut self, hash: &[u8; 32]) -> io::Result<Vec<u8>> {
         let idx = *self
             .chunk_index
-            .get(hash_hex)
+            .get(hash)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("Chunk not found: {}", hash_hex),
+                    format!("Chunk not found: {}", crate::dedup::hash_to_hex(hash)),
                 )
             })?;
 
@@ -278,6 +313,25 @@ impl BetaReader {
         let block_offset = record.offset;
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
+
+        let shm = self.shm_cache.clone();
+        if let Some(shm) = shm {
+            if let Some(chunk_data) = shm.read_block_chunk(block_offset, inner_offset, original_size) {
+                self.metrics.record_cache_hit();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(chunk_data);
+            }
+            self.metrics.record_cache_miss();
+            self.ensure_block_loaded(block_offset)?;
+            if let Some(chunk_data) = shm.read_block_chunk(block_offset, inner_offset, original_size) {
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(chunk_data);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Failed to read chunk from shared memory cache after loading",
+            ));
+        }
 
         if self.block_cache.contains_key(&block_offset) {
             self.metrics.record_cache_hit();
@@ -331,7 +385,12 @@ impl BetaReader {
                 for chunk_hash in &file_record.chunks {
                     if let Some(&idx) = self.chunk_index.get(chunk_hash) {
                         let offset = self.manifest.chunk_table[idx].offset;
-                        if !self.block_cache.contains_key(&offset) && !self.prefetching_offsets.contains(&offset) {
+                        let is_cached = if let Some(ref shm) = self.shm_cache {
+                            shm.contains(offset)
+                        } else {
+                            self.block_cache.contains_key(&offset)
+                        };
+                        if !is_cached && !self.prefetching_offsets.contains(&offset) {
                             self.prefetching_offsets.insert(offset);
                             return Some(offset);
                         }
@@ -415,15 +474,19 @@ impl BetaReader {
     pub fn insert_prefetched_block(&mut self, offset: u64, decompressed: Vec<u8>) {
         self.prefetching_offsets.remove(&offset);
         
-        // Evict oldest block if cache is full
-        if self.block_cache.len() >= MAX_CACHED_BLOCKS
-            && let Some(oldest_offset) = self.block_cache_order.first().copied() {
-                self.block_cache.remove(&oldest_offset);
-                self.block_cache_order.remove(0);
-            }
+        if let Some(ref shm) = self.shm_cache {
+            shm.write_block(offset, &decompressed);
+        } else {
+            // Evict oldest block if cache is full
+            if self.block_cache.len() >= MAX_CACHED_BLOCKS
+                && let Some(oldest_offset) = self.block_cache_order.first().copied() {
+                    self.block_cache.remove(&oldest_offset);
+                    self.block_cache_order.remove(0);
+                }
 
-        self.block_cache_order.push(offset);
-        self.block_cache.insert(offset, decompressed);
+            self.block_cache_order.push(offset);
+            self.block_cache.insert(offset, decompressed);
+        }
     }
 }
 
@@ -655,5 +718,53 @@ mod tests {
         assert_eq!(content_2, b"Content of file 2");
 
         std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_beta_and_stream_block_alignment() {
+        use crate::stream_writer::StreamBetaWriter;
+        use std::io::Cursor;
+
+        // 1. Test BetaWriter block alignment
+        {
+            let dir = std::env::temp_dir().join("nra_beta_alignment.nra");
+            let mut writer = BetaWriter::new();
+            writer.add_file("f1.bin", &[0x11; 1000]);
+            // Force a new block by adding enough data or different files (since BetaWriter packs chunks)
+            // Wait, to force different blocks in BetaWriter we can let it pack multiple blocks
+            // or just write a large amount of unique data.
+            // Let's add 3 files of size > 4MB to get multiple solid blocks.
+            writer.add_file("large1.bin", &vec![0xAA; 5 * 1024 * 1024]);
+            writer.add_file("large2.bin", &vec![0xBB; 5 * 1024 * 1024]);
+            writer.save(&dir).unwrap();
+
+            let reader = BetaReader::open(&dir).unwrap();
+            for chunk in &reader.manifest().chunk_table {
+                assert_eq!(chunk.offset % 4096, 0, "BetaWriter chunk offset must be aligned to 4096: {}", chunk.offset);
+            }
+            std::fs::remove_file(&dir).ok();
+        }
+
+        // 2. Test StreamBetaWriter block alignment
+        {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut sw = StreamBetaWriter::new(&mut buf).unwrap();
+                sw.add_file("f1.bin", &[0x11; 1000]).unwrap();
+                // Force flush by adding a large file (> 4MB)
+                sw.add_file("large.bin", &vec![0x22; 5 * 1024 * 1024]).unwrap();
+                sw.add_file("f2.bin", &[0x33; 1000]).unwrap();
+                sw.finalize().unwrap();
+            }
+
+            let dir = std::env::temp_dir().join("nra_stream_alignment.nra");
+            std::fs::write(&dir, buf.into_inner()).unwrap();
+
+            let reader = BetaReader::open(&dir).unwrap();
+            for chunk in &reader.manifest().chunk_table {
+                assert_eq!(chunk.offset % 4096, 0, "StreamBetaWriter chunk offset must be aligned to 4096: {}", chunk.offset);
+            }
+            std::fs::remove_file(&dir).ok();
+        }
     }
 }

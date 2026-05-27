@@ -19,6 +19,8 @@ pub mod crypto;   // AES-256-GCM block encryption
 pub mod metrics;  // Lock-free performance counters
 pub mod stream_writer;  // Streaming single-pass writer
 pub mod delta;    // Delta updates (append without rebuild)
+pub mod shm_cache; // Cross-process block cache in Shared Memory
+pub mod io_uring_reader; // io_uring async random access reader
 
 // Stage 4: Revenue-Critical Features
 pub mod sampler;        // Elastic Determinism + Mid-Epoch Resumption
@@ -32,6 +34,7 @@ pub use writer::{NraWriter, OptimizationMode};
 pub use beta_writer::BetaWriter;
 pub use beta_reader::BetaReader;
 pub use async_reader::{AsyncRandomAccess, AsyncBetaReader};
+pub use io_uring_reader::IoUringReader;
 pub use codec::Codec;
 pub use crypto::{encrypt_block, decrypt_block, key_from_env};
 pub use metrics::{Metrics, MetricsSnapshot};
