@@ -1,5 +1,5 @@
 pub const MAGIC_BYTES: [u8; 4] = [0x4E, 0x52, 0x41, 0x00]; // "NRA\0"
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 pub const HEADER_SIZE: usize = 32;
 
 /// NRA Binary Header Layout (32 bytes, Little-Endian):

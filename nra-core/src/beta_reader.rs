@@ -29,7 +29,8 @@ pub struct BetaReader {
     mmap: Mmap,
     #[allow(dead_code)]
     header: NraHeader,
-    manifest: BetaManifest,
+    manifest_lazy: std::sync::OnceLock<BetaManifest>,
+    flat_manifest_bytes: Option<(usize, usize)>,
     /// Fast lookup: chunk hash → index into chunk_table
     chunk_index: HashMap<[u8; 32], usize>,
     /// Fast lookup: file_id → index into files
@@ -64,15 +65,7 @@ impl BetaReader {
         file.seek(SeekFrom::Start(header.manifest_offset))?;
         file.read_exact(&mut manifest_buf)?;
 
-        let manifest = BetaManifest::deserialize(&manifest_buf)?;
-
-        let chunk_index: HashMap<[u8; 32], usize> = manifest
-            .chunk_table
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.hash, i))
-            .collect();
-
+        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3);
         let mmap = unsafe { Mmap::map(&file)? };
 
         #[cfg(target_family = "unix")]
@@ -88,39 +81,95 @@ impl BetaReader {
             }
         }
 
-        let dictionary = if let Some(dict_b64) = &manifest.dictionary {
-            use base64::{Engine as _, engine::general_purpose::STANDARD};
-            Some(STANDARD.decode(dict_b64).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to decode dictionary: {}", e))
-            })?)
+        let mut uuid_bytes = [0u8; 16];
+
+        let (manifest_lazy, flat_manifest_bytes, chunk_index, file_index, file_id_cache, dictionary) = if is_flat {
+            let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+            let string_table_start = 48 + records_size;
+            let mut file_id_cache = Vec::new();
+            
+            if manifest_buf.len() >= 48 {
+                uuid_bytes.copy_from_slice(&manifest_buf[32..48]);
+            }
+            
+            let mut current = &manifest_buf[string_table_start..];
+            while !current.is_empty() {
+                if let Some(null_pos) = current.iter().position(|&b| b == 0) {
+                    if let Ok(s) = std::str::from_utf8(&current[..null_pos]) {
+                        if !s.is_empty() {
+                            file_id_cache.push(s.to_string());
+                        }
+                    }
+                    current = &current[null_pos + 1..];
+                } else {
+                    break;
+                }
+            }
+
+            (
+                std::sync::OnceLock::new(),
+                Some((header.manifest_offset as usize, header.manifest_size as usize)),
+                HashMap::new(),
+                HashMap::new(),
+                file_id_cache,
+                None,
+            )
         } else {
-            None
+            let manifest = BetaManifest::deserialize(&manifest_buf)?;
+            uuid_bytes = manifest.uuid;
+            
+            let chunk_index: HashMap<[u8; 32], usize> = manifest
+                .chunk_table
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.hash, i))
+                .collect();
+
+            let file_id_cache: Vec<String> = manifest.files.iter().map(|f| f.id.clone()).collect();
+            let file_index: HashMap<String, usize> = manifest
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.id.clone(), i))
+                .collect();
+
+            // Sanity check: manifest summary must match actual file count
+            if manifest.summary.total_files != manifest.files.len() as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Manifest integrity error: summary claims {} files, but manifest contains {} file records",
+                        manifest.summary.total_files, manifest.files.len()
+                    ),
+                ));
+            }
+
+            let dictionary = if let Some(dict_b64) = &manifest.dictionary {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                Some(STANDARD.decode(dict_b64).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("Failed to decode dictionary: {}", e))
+                })?)
+            } else {
+                None
+            };
+
+            let lock = std::sync::OnceLock::new();
+            let _ = lock.set(manifest);
+            (lock, None, chunk_index, file_index, file_id_cache, dictionary)
         };
-
-        let file_id_cache: Vec<String> = manifest.files.iter().map(|f| f.id.clone()).collect();
-        let file_index: HashMap<String, usize> = manifest
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.id.clone(), i))
-            .collect();
-
-        // Sanity check: manifest summary must match actual file count
-        if manifest.summary.total_files != manifest.files.len() as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Manifest integrity error: summary claims {} files, but manifest contains {} file records",
-                    manifest.summary.total_files, manifest.files.len()
-                ),
-            ));
-        }
 
         let path_buf = std::fs::canonicalize(path.as_ref())
             .unwrap_or_else(|_| path.as_ref().to_path_buf());
         let path_str = path_buf.to_string_lossy();
-        let hash_str = blake3::hash(path_str.as_bytes()).to_hex();
-        let shm_name = format!("nra_shm_{}", hash_str);
+        
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(path_str.as_bytes());
+        hasher.update(&uuid_bytes);
+        let hash_str = hasher.finalize().to_hex();
+        
+        // macOS limits POSIX shared memory name length to 31 characters (including leading slash).
+        // Use prefix "nra_" (4 chars) + first 22 chars of the hex hash.
+        let shm_name = format!("nra_{}", &hash_str[..22]);
 
         let use_shm = std::env::var("NRA_SHM_CACHE")
             .map(|v| v != "false" && v != "0")
@@ -138,10 +187,11 @@ impl BetaReader {
             None
         };
 
-        Ok(Self {
+        let reader = Self {
             mmap,
             header,
-            manifest,
+            manifest_lazy,
+            flat_manifest_bytes,
             chunk_index,
             file_index,
             cache: std::sync::Mutex::new(CacheInner {
@@ -159,7 +209,9 @@ impl BetaReader {
             }),
             prefetch_lookahead: std::sync::atomic::AtomicUsize::new(16),
             shm_cache,
-        })
+        };
+        reader.adjust_lookahead_based_on_ram();
+        Ok(reader)
     }
 
     pub fn set_decryption_key(&self, key: [u8; 32]) {
@@ -171,7 +223,16 @@ impl BetaReader {
     }
 
     pub fn manifest(&self) -> &BetaManifest {
-        &self.manifest
+        self.manifest_lazy.get_or_init(|| {
+            if let Some((offset, size)) = self.flat_manifest_bytes {
+                let buf = &self.mmap[offset..offset + size];
+                let flat = crate::manifest::FlatManifest::deserialize(buf)
+                    .expect("Failed to deserialize flat manifest");
+                flat.to_beta_manifest()
+            } else {
+                unreachable!("Manifest should be initialized during open for legacy v1/v2")
+            }
+        })
     }
 
     /// Returns cached list of file IDs (zero-alloc on repeated calls).
@@ -180,7 +241,12 @@ impl BetaReader {
     }
 
     pub fn file_size(&self, id: &str) -> Option<u64> {
-        self.file_index.get(id).map(|&idx| self.manifest.files[idx].original_size)
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            crate::manifest::FlatManifest::lookup_raw(manifest_buf, id).map(|r| r.original_size as u64)
+        } else {
+            self.file_index.get(id).map(|&idx| self.manifest().files[idx].original_size)
+        }
     }
 
     /// Read and reconstruct a file from its chunk recipe.
@@ -203,10 +269,33 @@ impl BetaReader {
             }
         }
 
+        // Fast path for zero-parse flat manifest
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
+                let encrypted = (r.flags & 0x100) != 0;
+                let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
+                let inner_offset = r.inner_offset as usize;
+                let original_size = r.original_size as usize;
+                let end = inner_offset + original_size;
+                if end > block_data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Chunk inner offset out of bounds in flat path: {}..{} > {}", inner_offset, end, block_data.len()),
+                    ));
+                }
+                self.metrics.record_file_read();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(block_data[inner_offset..end].to_vec());
+            } else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "File not found in flat manifest"));
+            }
+        }
+
         let idx = *self.file_index.get(file_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
         })?;
-        let file_record = &self.manifest.files[idx];
+        let file_record = &self.manifest().files[idx];
 
         let expected_size = file_record.original_size as usize;
         let mut result = Vec::with_capacity(expected_size);
@@ -234,55 +323,71 @@ impl BetaReader {
     pub fn next_block_offsets(&self, upcoming_file_ids: &[&str], max_blocks: usize) -> Vec<u64> {
         let mut offsets = Vec::new();
         let mut seen = HashSet::new();
-        for file_id in upcoming_file_ids {
-            if let Some(&idx) = self.file_index.get(*file_id) {
-                let file_record = &self.manifest.files[idx];
-                for chunk_hash in &file_record.chunks {
-                    if let Some(&idx) = self.chunk_index.get(chunk_hash) {
-                        let offset = self.manifest.chunk_table[idx].offset;
-                        if seen.insert(offset) {
-                            offsets.push(offset);
+        
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            for file_id in upcoming_file_ids {
+                if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
+                    let block_offset = r.block_offset;
+                    if seen.insert(block_offset) {
+                        offsets.push(block_offset);
+                    }
+                }
+                if offsets.len() >= max_blocks {
+                    break;
+                }
+            }
+        } else {
+            for file_id in upcoming_file_ids {
+                if let Some(&idx) = self.file_index.get(*file_id) {
+                    let file_record = &self.manifest().files[idx];
+                    for chunk_hash in &file_record.chunks {
+                        if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                            let offset = self.manifest().chunk_table[idx].offset;
+                            if seen.insert(offset) {
+                                offsets.push(offset);
+                            }
                         }
                     }
                 }
-            }
-            if offsets.len() >= max_blocks {
-                break;
+                if offsets.len() >= max_blocks {
+                    break;
+                }
             }
         }
         offsets.truncate(max_blocks);
         offsets
     }
 
-    /// Ensure a block at the given offset is loaded and decompressed in the cache.
-    pub fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
+    /// Helper to load, verify, decrypt, and decompress block directly.
+    fn get_or_load_block(&self, block_offset: u64, compressed_size: usize, expected_crc: u32, encrypted: bool) -> io::Result<Arc<Vec<u8>>> {
         {
             let cache = self.cache.lock().unwrap();
-            if cache.block_cache.contains_key(&block_offset) {
-                return Ok(());
+            if let Some(block) = cache.block_cache.get(&block_offset) {
+                self.metrics.record_cache_hit();
+                return Ok(block.clone());
             }
         }
+
         if let Some(ref shm) = self.shm_cache {
-            if shm.contains(block_offset) {
-                return Ok(());
+            if let Some(data) = shm.read_block(block_offset) {
+                self.metrics.record_cache_hit();
+                let block = Arc::new(data);
+                let mut cache = self.cache.lock().unwrap();
+                if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
+                    if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
+                        cache.block_cache.remove(&oldest_offset);
+                        cache.block_cache_order.remove(0);
+                    }
+                }
+                cache.block_cache_order.push(block_offset);
+                cache.block_cache.insert(block_offset, block.clone());
+                return Ok(block);
             }
         }
 
-        // Find any chunk record that belongs to this block to get compressed_size and crc32.
-        let (compressed_size, expected_crc) = self
-            .manifest
-            .chunk_table
-            .iter()
-            .find(|c| c.offset == block_offset)
-            .map(|c| (c.compressed_size as usize, c.crc32))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("No chunk found for block offset {}", block_offset),
-                )
-            })?;
+        self.metrics.record_cache_miss();
 
-        // Fetch the whole block from memory map
         let end_offset = block_offset as usize + compressed_size;
         if end_offset > self.mmap.len() {
             return Err(io::Error::new(
@@ -292,7 +397,6 @@ impl BetaReader {
         }
         let buf = &self.mmap[block_offset as usize..end_offset];
 
-        // Verify CRC32
         let computed_crc = calc_crc32(buf);
         if computed_crc != expected_crc {
             return Err(io::Error::new(
@@ -304,38 +408,65 @@ impl BetaReader {
             ));
         }
 
-        // Decrypt if necessary, otherwise use the raw mmap slice directly
-        let key_opt = *self.decryption_key.read().unwrap();
-        let decompression_input: std::borrow::Cow<[u8]> = if self.manifest.summary.encrypted {
+        thread_local! {
+            static DECRYPT_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+        }
+
+        let decompressed = if encrypted {
+            let key_opt = *self.decryption_key.read().unwrap();
             let key = key_opt.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
             })?;
-            std::borrow::Cow::Owned(crypto::decrypt_block(buf, &key)?)
+            DECRYPT_BUFFER.with(|cell| {
+                let mut cell_buf = cell.borrow_mut();
+                crypto::decrypt_block_inplace(buf, &key, &mut *cell_buf)?;
+                codec::decompress(&*cell_buf, self.dictionary.as_deref())
+            })?
         } else {
-            std::borrow::Cow::Borrowed(buf)
+            codec::decompress(buf, self.dictionary.as_deref())?
         };
 
-        let decompressed = codec::decompress(
-            &decompression_input,
-            self.dictionary.as_deref()
-        )?;
+        let block = Arc::new(decompressed);
 
         if let Some(ref shm) = self.shm_cache {
-            shm.write_block(block_offset, &decompressed);
-        } else {
-            let mut cache = self.cache.lock().unwrap();
-            // Evict oldest block if cache is full
-            if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
-                if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
-                    cache.block_cache.remove(&oldest_offset);
-                    cache.block_cache_order.remove(0);
-                }
-            }
-
-            cache.block_cache_order.push(block_offset);
-            cache.block_cache.insert(block_offset, Arc::new(decompressed));
+            shm.write_block(block_offset, &block);
         }
 
+        let mut cache = self.cache.lock().unwrap();
+        if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
+            if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
+                cache.block_cache.remove(&oldest_offset);
+                cache.block_cache_order.remove(0);
+            }
+        }
+        cache.block_cache_order.push(block_offset);
+        cache.block_cache.insert(block_offset, block.clone());
+
+        Ok(block)
+    }
+
+    /// Ensure a block at the given offset is loaded and decompressed in the cache.
+    pub fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
+        let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+            let num_records = records_size / 72;
+            let ptr = manifest_buf[48..48+records_size].as_ptr() as *const crate::manifest::FlatFileRecord;
+            let records_slice = unsafe { std::slice::from_raw_parts(ptr, num_records) };
+            
+            let r = records_slice.iter().find(|r| r.block_offset == block_offset).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("No block found at offset {}", block_offset))
+            })?;
+            (r.compressed_size as usize, r.crc32, (r.flags & 0x100) != 0)
+        } else {
+            let manifest = self.manifest();
+            let c = manifest.chunk_table.iter().find(|c| c.offset == block_offset).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("No block found at offset {}", block_offset))
+            })?;
+            (c.compressed_size as usize, c.crc32, manifest.summary.encrypted)
+        };
+
+        self.get_or_load_block(block_offset, compressed_size, expected_crc, encrypted)?;
         Ok(())
     }
 
@@ -351,7 +482,7 @@ impl BetaReader {
                 )
             })?;
 
-        let record = &self.manifest.chunk_table[idx];
+        let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
@@ -416,7 +547,7 @@ impl BetaReader {
                 )
             })?;
 
-        let record = &self.manifest.chunk_table[idx];
+        let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
@@ -492,10 +623,40 @@ impl BetaReader {
             }
         }
 
+        // Fast path for zero-parse flat manifest
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
+                let encrypted = (r.flags & 0x100) != 0;
+                let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
+                let inner_offset = r.inner_offset as usize;
+                let original_size = r.original_size as usize;
+                let end = inner_offset + original_size;
+                if end > block_data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Chunk inner offset out of bounds in flat path: {}..{} > {}", inner_offset, end, block_data.len()),
+                    ));
+                }
+                if out.len() < original_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Output buffer too small: expected {}, got {}", original_size, out.len()),
+                    ));
+                }
+                out[..original_size].copy_from_slice(&block_data[inner_offset..end]);
+                self.metrics.record_file_read();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(original_size);
+            } else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "File not found in flat manifest"));
+            }
+        }
+
         let idx = *self.file_index.get(file_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
         })?;
-        let file_record = &self.manifest.files[idx];
+        let file_record = &self.manifest().files[idx];
 
         let expected_size = file_record.original_size as usize;
         if out.len() < expected_size {
@@ -510,7 +671,7 @@ impl BetaReader {
             let chunk_idx = *self.chunk_index.get(hash).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Chunk index lookup failed")
             })?;
-            let chunk_size = self.manifest.chunk_table[chunk_idx].original_size as usize;
+            let chunk_size = self.manifest().chunk_table[chunk_idx].original_size as usize;
             self.read_chunk_into(hash, &mut out[offset..offset + chunk_size])?;
             offset += chunk_size;
         }
@@ -541,6 +702,22 @@ impl BetaReader {
         self.prefetch_lookahead.store(lookahead, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn adjust_lookahead_based_on_ram(&self) {
+        if let Some(free_mem) = get_free_memory() {
+            let lookahead = if free_mem < 500 * 1024 * 1024 {
+                1
+            } else if free_mem < 2 * 1024 * 1024 * 1024 {
+                4
+            } else if free_mem < 4 * 1024 * 1024 * 1024 {
+                8
+            } else {
+                16
+            };
+            self.set_prefetch_lookahead(lookahead);
+            eprintln!("⚙️ Adjusted prefetch lookahead to {} based on system memory limit", lookahead);
+        }
+    }
+
     /// Returns the next block offset to prefetch, if any, within the lookahead window.
     pub fn next_prefetch_offset(&self) -> Option<u64> {
         let mut prefetch = self.prefetch.lock().unwrap();
@@ -548,22 +725,42 @@ impl BetaReader {
         let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
         let end = std::cmp::min(start + lookahead, prefetch.schedule.len());
         
-        for idx in start..end {
-            let file_id = &prefetch.schedule[idx];
-            if let Some(&idx) = self.file_index.get(file_id) {
-                let file_record = &self.manifest.files[idx];
-                for chunk_hash in &file_record.chunks {
-                    if let Some(&idx) = self.chunk_index.get(chunk_hash) {
-                        let offset = self.manifest.chunk_table[idx].offset;
-                        let is_cached = if let Some(ref shm) = self.shm_cache {
-                            shm.contains(offset)
-                        } else {
-                            let cache = self.cache.lock().unwrap();
-                            cache.block_cache.contains_key(&offset)
-                        };
-                        if !is_cached && !prefetch.prefetching_offsets.contains(&offset) {
-                            prefetch.prefetching_offsets.insert(offset);
-                            return Some(offset);
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            for idx in start..end {
+                let file_id = &prefetch.schedule[idx];
+                if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
+                    let block_offset = r.block_offset;
+                    let is_cached = if let Some(ref shm) = self.shm_cache {
+                        shm.contains(block_offset)
+                    } else {
+                        let cache = self.cache.lock().unwrap();
+                        cache.block_cache.contains_key(&block_offset)
+                    };
+                    if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
+                        prefetch.prefetching_offsets.insert(block_offset);
+                        return Some(block_offset);
+                    }
+                }
+            }
+        } else {
+            for idx in start..end {
+                let file_id = &prefetch.schedule[idx];
+                if let Some(&idx) = self.file_index.get(file_id) {
+                    let file_record = &self.manifest().files[idx];
+                    for chunk_hash in &file_record.chunks {
+                        if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                            let block_offset = self.manifest().chunk_table[idx].offset;
+                            let is_cached = if let Some(ref shm) = self.shm_cache {
+                                shm.contains(block_offset)
+                            } else {
+                                let cache = self.cache.lock().unwrap();
+                                cache.block_cache.contains_key(&block_offset)
+                            };
+                            if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
+                                prefetch.prefetching_offsets.insert(block_offset);
+                                return Some(block_offset);
+                            }
                         }
                     }
                 }
@@ -578,18 +775,30 @@ impl BetaReader {
     }
 
     pub fn get_block_info_and_compressed_data(&self, block_offset: u64) -> io::Result<(Vec<u8>, u32, bool)> {
-        let (compressed_size, expected_crc) = self
-            .manifest
-            .chunk_table
-            .iter()
-            .find(|c| c.offset == block_offset)
-            .map(|c| (c.compressed_size as usize, c.crc32))
-            .ok_or_else(|| {
+        let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+            let num_records = records_size / 72;
+            let ptr = manifest_buf[48..48+records_size].as_ptr() as *const crate::manifest::FlatFileRecord;
+            let records_slice = unsafe { std::slice::from_raw_parts(ptr, num_records) };
+            
+            let r = records_slice.iter().find(|r| r.block_offset == block_offset).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("No chunk found for block offset {}", block_offset),
+                    format!("No block found for block offset {}", block_offset),
                 )
             })?;
+            (r.compressed_size as usize, r.crc32, (r.flags & 0x100) != 0)
+        } else {
+            let manifest = self.manifest();
+            let c = manifest.chunk_table.iter().find(|c| c.offset == block_offset).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("No block found for block offset {}", block_offset),
+                )
+            })?;
+            (c.compressed_size as usize, c.crc32, manifest.summary.encrypted)
+        };
 
         let end_offset = block_offset as usize + compressed_size;
         if end_offset > self.mmap.len() {
@@ -599,7 +808,7 @@ impl BetaReader {
             ));
         }
         let buf = &self.mmap[block_offset as usize..end_offset];
-        Ok((buf.to_vec(), expected_crc, self.manifest.summary.encrypted))
+        Ok((buf.to_vec(), expected_crc, encrypted))
     }
 
     pub fn get_decryption_key_and_dict(&self) -> (Option<[u8; 32]>, Option<Vec<u8>>) {
@@ -694,8 +903,18 @@ impl BetaReader {
         let schedule_refs: Vec<&str> = prefetch.schedule[start..end].iter().map(|s| s.as_str()).collect();
         let upcoming_offsets = self.next_block_offsets(&schedule_refs, lookahead);
         for offset in upcoming_offsets {
-            if let Some(c) = self.manifest.chunk_table.iter().find(|c| c.offset == offset) {
-                let size = c.compressed_size as usize;
+            let size = if let Some((m_offset, m_size)) = self.flat_manifest_bytes {
+                let manifest_buf = &self.mmap[m_offset..m_offset + m_size];
+                let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+                let num_records = records_size / 72;
+                let ptr = manifest_buf[48..48+records_size].as_ptr() as *const crate::manifest::FlatFileRecord;
+                let records_slice = unsafe { std::slice::from_raw_parts(ptr, num_records) };
+                records_slice.iter().find(|r| r.block_offset == offset).map(|r| r.compressed_size as usize)
+            } else {
+                self.manifest().chunk_table.iter().find(|c| c.offset == offset).map(|c| c.compressed_size as usize)
+            };
+            
+            if let Some(size) = size {
                 self.advise_willneed(offset, size);
             }
         }
@@ -707,9 +926,14 @@ mod tests {
     use super::*;
     use crate::beta_writer::BetaWriter;
 
+    fn temp_archive_path(prefix: &str) -> std::path::PathBuf {
+        let rand_val: u32 = rand::random();
+        std::env::temp_dir().join(format!("{}_{}_{}.nra", prefix, std::process::id(), rand_val))
+    }
+
     #[test]
     fn beta_roundtrip() {
-        let dir = std::env::temp_dir().join("nra_beta_roundtrip.nra");
+        let dir = temp_archive_path("nra_beta_roundtrip");
 
         let mut writer = BetaWriter::new();
         writer.set_name("Beta Test Archive");
@@ -719,6 +943,16 @@ mod tests {
 
         let mut reader = BetaReader::open(&dir).unwrap();
         assert_eq!(reader.manifest().summary.total_files, 2);
+
+        if let Some((offset, size)) = reader.flat_manifest_bytes {
+            let manifest_buf = &reader.mmap[offset..offset + size];
+            let flat = crate::manifest::FlatManifest::deserialize(manifest_buf).unwrap();
+            for (idx, r) in flat.records.iter().enumerate() {
+                let name = crate::manifest::FlatManifest::get_string_raw(manifest_buf, r.string_offset).unwrap();
+                println!("DEBUG: Record {}: name='{}', block_offset={}, inner_offset={}, original_size={}, hash={:?}", 
+                    idx, name, r.block_offset, r.inner_offset, r.original_size, &r.hash[..4]);
+            }
+        }
 
         let hello = reader.read_file("hello.txt").unwrap();
         assert_eq!(&hello, b"Hello, NRA BETA! This is a dedup test.");
@@ -730,8 +964,40 @@ mod tests {
     }
 
     #[test]
+    fn test_shm_cache_invalidation_via_uuid() {
+        let dir = temp_archive_path("nra_shm_uuid_test");
+
+        // 1. Write archive V1 with data "VERSION 1"
+        {
+            let mut writer = BetaWriter::new();
+            writer.add_file("f1.txt", b"VERSION 1");
+            writer.save(&dir).unwrap();
+        }
+
+        // Open with BetaReader. The block cache should cache "VERSION 1".
+        let reader1 = BetaReader::open(&dir).unwrap();
+        let d1 = reader1.read_file("f1.txt").unwrap();
+        assert_eq!(&d1, b"VERSION 1");
+
+        // 2. Overwrite the SAME file path with data "VERSION 2"
+        {
+            let mut writer = BetaWriter::new();
+            writer.add_file("f1.txt", b"VERSION 2");
+            writer.save(&dir).unwrap();
+        }
+
+        // Open again. Because of UUID block cache invalidation, we should get "VERSION 2"
+        // even though the filesystem path is exactly the same!
+        let reader2 = BetaReader::open(&dir).unwrap();
+        let d2 = reader2.read_file("f1.txt").unwrap();
+        assert_eq!(&d2, b"VERSION 2");
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
     fn beta_dedup_identical_files() {
-        let dir = std::env::temp_dir().join("nra_beta_dedup.nra");
+        let dir = temp_archive_path("nra_beta_dedup");
 
         let data = vec![0x42u8; 65536]; // 64 KB
 
@@ -759,7 +1025,7 @@ mod tests {
     
     #[test]
     fn crypto_roundtrip_beta() {
-        let dir = std::env::temp_dir().join("nra_beta_crypto.nra");
+        let dir = temp_archive_path("nra_beta_crypto");
         let key = [0x42u8; 32];
 
         let mut writer = BetaWriter::new();
@@ -777,7 +1043,7 @@ mod tests {
 
     #[test]
     fn wrong_key_fails_beta() {
-        let dir = std::env::temp_dir().join("nra_beta_wrong_key.nra");
+        let dir = temp_archive_path("nra_beta_wrong_key");
         let key = [0x42u8; 32];
         let wrong_key = [0x00u8; 32];
 
@@ -796,7 +1062,7 @@ mod tests {
 
     #[test]
     fn pack_beta_lz4_roundtrip() {
-        let dir = std::env::temp_dir().join("nra_beta_lz4.nra");
+        let dir = temp_archive_path("nra_beta_lz4");
 
         let mut writer = BetaWriter::new();
         writer.set_codec(crate::codec::Codec::Lz4);
@@ -812,7 +1078,7 @@ mod tests {
 
     #[test]
     fn beta_many_small_files() {
-        let dir = std::env::temp_dir().join("nra_beta_small.nra");
+        let dir = temp_archive_path("nra_beta_small");
 
         let mut writer = BetaWriter::new();
         // 100 JSON files with common schema — should compress extremely well in solid blocks
@@ -840,9 +1106,11 @@ mod tests {
 
     #[test]
     fn dictionary_roundtrip() {
-        let dir = std::env::temp_dir().join("nra_beta_dictionary.nra");
+        let dir = temp_archive_path("nra_beta_dictionary");
 
         let mut writer = BetaWriter::new();
+        // Force legacy NRA\x02 path so dictionaries are serialized and testable
+        writer.add_file("multi_chunk_file.bin", &[0xDE, 0xAD, 0xBE, 0xEF].repeat(65536));
         // Add a bunch of small, highly repetitive JSON files
         for i in 0..200 {
             let json = format!(
@@ -868,10 +1136,13 @@ mod tests {
 
     #[test]
     fn test_beta_large_manifest_zstd_compression() {
-        let dir = std::env::temp_dir().join("nra_beta_large_manifest_zstd.nra");
+        let dir = temp_archive_path("nra_beta_large_manifest_zstd");
 
         let mut writer = BetaWriter::new();
         writer.set_name("Beta Zstd Test");
+
+        // Add a larger file that gets sliced into multiple chunks by Gear CDC to force legacy fallback (NRA\x02)
+        writer.add_file("multi_chunk_file.bin", &[0xDE, 0xAD, 0xBE, 0xEF].repeat(65536));
 
         // Add 100 files with long names to make manifest large enough for Zstd compression
         for i in 0..100 {
@@ -890,7 +1161,10 @@ mod tests {
 
         // Verify with BetaReader
         let mut reader = BetaReader::open(&dir).unwrap();
-        assert_eq!(reader.manifest().summary.total_files, 100);
+        assert_eq!(reader.manifest().summary.total_files, 101);
+        let multi_chunk_content = reader.read_file("multi_chunk_file.bin").unwrap();
+        assert_eq!(multi_chunk_content, [0xDE, 0xAD, 0xBE, 0xEF].repeat(65536));
+
         for i in 0..100 {
             let id = format!("this_is_a_very_long_file_path_for_testing_manifest_compression_beta_format_{:04}.bin", i);
             let content = reader.read_file(&id).unwrap();
@@ -902,7 +1176,7 @@ mod tests {
 
     #[test]
     fn test_prefetch_schedule_local() {
-        let dir = std::env::temp_dir().join("nra_beta_prefetch_test.nra");
+        let dir = temp_archive_path("nra_beta_prefetch_test");
 
         let mut writer = BetaWriter::new();
         writer.set_name("Beta Prefetch Test");
@@ -922,8 +1196,13 @@ mod tests {
         let upcoming = vec!["file_2.bin", "file_5.bin", "file_8.bin"];
         reader.prefetch_schedule(&upcoming);
 
-        // After prefetching, some blocks should be in the cache
-        assert!(reader.cache.lock().unwrap().block_cache.len() > 0, "Block cache should have prefetched blocks loaded");
+        // After prefetching, some blocks should be in the cache (either local or SHM)
+        let local_cached = reader.cache.lock().unwrap().block_cache.len() > 0;
+        let shm_cached = reader.shm_cache.as_ref().map(|shm| {
+            let offsets = reader.next_block_offsets(&upcoming, upcoming.len());
+            offsets.iter().any(|&o| shm.contains(o))
+        }).unwrap_or(false);
+        assert!(local_cached || shm_cached, "Block cache should have prefetched blocks loaded");
 
         // Verify we can read files normally (hits cache)
         let content_2 = reader.read_file("file_2.bin").unwrap();
@@ -939,7 +1218,7 @@ mod tests {
 
         // 1. Test BetaWriter block alignment
         {
-            let dir = std::env::temp_dir().join("nra_beta_alignment.nra");
+            let dir = temp_archive_path("nra_beta_alignment");
             let mut writer = BetaWriter::new();
             writer.add_file("f1.bin", &[0x11; 1000]);
             // Force a new block by adding enough data or different files (since BetaWriter packs chunks)
@@ -969,7 +1248,7 @@ mod tests {
                 sw.finalize().unwrap();
             }
 
-            let dir = std::env::temp_dir().join("nra_stream_alignment.nra");
+            let dir = temp_archive_path("nra_stream_alignment");
             std::fs::write(&dir, buf.into_inner()).unwrap();
 
             let reader = BetaReader::open(&dir).unwrap();
@@ -979,4 +1258,44 @@ mod tests {
             std::fs::remove_file(&dir).ok();
         }
     }
+}
+
+fn get_free_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if line.starts_with("MemAvailable:") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let Ok(kb) = parts[1].parse::<u64>() {
+                            return Some(kb * 1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::mem;
+        use std::ptr;
+        let mut physical_memory: u64 = 0;
+        let mut len = mem::size_of::<u64>();
+        let name = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let res = unsafe {
+            libc::sysctl(
+                name.as_ptr() as *mut libc::c_int,
+                2,
+                &mut physical_memory as *mut u64 as *mut libc::c_void,
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if res == 0 {
+            return Some(physical_memory / 4); // эвристика: считаем свободной 25% от физической памяти
+        }
+    }
+    None
 }

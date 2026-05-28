@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -480,6 +481,29 @@ impl<'de> Deserialize<'de> for BetaFileRecord {
     }
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+
+pub fn generate_uuid() -> [u8; 16] {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&now.to_le_bytes());
+    hasher.update(&count.to_le_bytes());
+    let hash = hasher.finalize();
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&hash.as_bytes()[0..16]);
+    uuid
+}
+
+fn generate_default_uuid() -> [u8; 16] {
+    [0u8; 16]
+}
+
 /// BETA Manifest: stores chunk table + file recipes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BetaManifest {
@@ -489,6 +513,8 @@ pub struct BetaManifest {
     pub files: Vec<BetaFileRecord>,
     #[serde(default)]
     pub dictionary: Option<String>,
+    #[serde(default = "generate_default_uuid")]
+    pub uuid: [u8; 16],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -525,15 +551,266 @@ impl BetaManifest {
             chunk_table: Vec::new(),
             files: Vec::new(),
             dictionary: None,
+            uuid: generate_uuid(),
         }
     }
 }
 
 impl_manifest_serde!(BetaManifest);
 
+pub const MANIFEST_MAGIC_V3: &[u8; 4] = b"NRA\x03";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct FlatFileRecord {
+    pub hash: [u8; 32],
+    pub block_offset: u64,
+    pub inner_offset: u32,
+    pub original_size: u32,
+    pub compressed_size: u32,
+    pub crc32: u32,
+    pub flags: u32,
+    pub string_offset: u32,
+    pub _padding: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatManifest {
+    pub total_files: u32,
+    pub total_chunks: u32,
+    pub total_original_bytes: u64,
+    pub total_stored_bytes: u64,
+    pub records: Vec<FlatFileRecord>,
+    pub string_table: Vec<u8>,
+    pub uuid: [u8; 16],
+}
+
+impl FlatManifest {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // 1. Magic
+        buf.extend_from_slice(MANIFEST_MAGIC_V3);
+        // 2. Summary header
+        buf.extend_from_slice(&self.total_files.to_le_bytes());
+        buf.extend_from_slice(&self.total_chunks.to_le_bytes());
+        buf.extend_from_slice(&self.total_original_bytes.to_le_bytes());
+        buf.extend_from_slice(&self.total_stored_bytes.to_le_bytes());
+        let records_size = (self.records.len() * 72) as u32;
+        buf.extend_from_slice(&records_size.to_le_bytes());
+        // 3. UUID (16 bytes)
+        buf.extend_from_slice(&self.uuid);
+        
+        // 4. Records
+        let records_bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.records.as_ptr() as *const u8,
+                self.records.len() * 72,
+            )
+        };
+        buf.extend_from_slice(records_bytes);
+        
+        // 5. String table
+        buf.extend_from_slice(&self.string_table);
+        
+        buf
+    }
+
+    pub fn deserialize(buf: &[u8]) -> Result<Self, std::io::Error> {
+        if buf.len() < 48 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Flat manifest too short"));
+        }
+        if &buf[0..4] != MANIFEST_MAGIC_V3 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid flat manifest magic"));
+        }
+        let total_files = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let total_chunks = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let total_original_bytes = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+        let total_stored_bytes = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+        let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&buf[32..48]);
+        
+        if buf.len() < 48 + records_size {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Flat manifest truncated"));
+        }
+        
+        let records_ptr = buf[48..48+records_size].as_ptr() as *const FlatFileRecord;
+        let num_records = records_size / 72;
+        let records = unsafe {
+            std::slice::from_raw_parts(records_ptr, num_records).to_vec()
+        };
+        
+        let string_table = buf[48+records_size..].to_vec();
+        
+        Ok(Self {
+            total_files,
+            total_chunks,
+            total_original_bytes,
+            total_stored_bytes,
+            records,
+            string_table,
+            uuid,
+        })
+    }
+
+    /// Zero-copy lookup of a file record by file ID in a raw manifest buffer.
+    pub fn lookup_raw<'a>(buf: &'a [u8], file_id: &str) -> Option<&'a FlatFileRecord> {
+        if buf.len() < 48 {
+            return None;
+        }
+        let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
+        if buf.len() < 48 + records_size {
+            return None;
+        }
+        let records_slice = unsafe {
+            let ptr = buf[48..48+records_size].as_ptr() as *const FlatFileRecord;
+            let num_records = records_size / 72;
+            std::slice::from_raw_parts(ptr, num_records)
+        };
+        
+        let mut low = 0;
+        let mut high = records_slice.len();
+        while low < high {
+            let mid = (low + high) / 2;
+            let r = &records_slice[mid];
+            if let Some(name) = Self::get_string_raw(buf, r.string_offset) {
+                match name.cmp(file_id) {
+                    std::cmp::Ordering::Equal => return Some(r),
+                    std::cmp::Ordering::Less => low = mid + 1,
+                    std::cmp::Ordering::Greater => high = mid,
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Extract a file ID string from the raw manifest buffer at a given string_offset.
+    pub fn get_string_raw<'a>(buf: &'a [u8], string_offset: u32) -> Option<&'a str> {
+        if buf.len() < 48 {
+            return None;
+        }
+        let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
+        let string_table_start = 48 + records_size;
+        let offset = string_table_start + string_offset as usize;
+        if offset >= buf.len() {
+            return None;
+        }
+        let table_slice = &buf[offset..];
+        let null_pos = table_slice.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&table_slice[..null_pos]).ok()
+    }
+
+    pub fn to_beta_manifest(&self) -> BetaManifest {
+        let mut manifest = BetaManifest::new();
+        manifest.summary.total_files = self.total_files as u64;
+        manifest.summary.total_chunks = self.total_chunks as u64;
+        manifest.summary.total_original_bytes = self.total_original_bytes;
+        manifest.summary.total_stored_bytes = self.total_stored_bytes;
+        manifest.uuid = self.uuid;
+        
+        let mut chunks = HashMap::new();
+        let serialized = self.serialize();
+        
+        for r in &self.records {
+            let chunk = BetaChunkRecord {
+                hash: r.hash,
+                offset: r.block_offset,
+                compressed_size: r.compressed_size as u64,
+                original_size: r.original_size as u64,
+                inner_offset: r.inner_offset as u64,
+                crc32: r.crc32,
+            };
+            chunks.insert(r.hash, chunk);
+            
+            if let Some(file_id) = Self::get_string_raw(&serialized, r.string_offset) {
+                manifest.files.push(BetaFileRecord {
+                    id: file_id.to_string(),
+                    original_size: r.original_size as u64,
+                    chunks: vec![r.hash],
+                });
+            }
+        }
+        manifest.chunk_table = chunks.into_values().collect();
+        manifest
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_manifest_roundtrip() {
+        let mut string_table = Vec::new();
+        let s1 = "file_1.png\0";
+        let s2 = "sub/file_2.jpg\0";
+        let offset1 = string_table.len() as u32;
+        string_table.extend_from_slice(s1.as_bytes());
+        let offset2 = string_table.len() as u32;
+        string_table.extend_from_slice(s2.as_bytes());
+
+        let r1 = FlatFileRecord {
+            hash: [1u8; 32],
+            block_offset: 1024,
+            inner_offset: 0,
+            original_size: 50000,
+            compressed_size: 25000,
+            crc32: 12345,
+            flags: 1, // Zstd
+            string_offset: offset1,
+            _padding: 0,
+        };
+
+        let r2 = FlatFileRecord {
+            hash: [2u8; 32],
+            block_offset: 4096,
+            inner_offset: 100,
+            original_size: 80000,
+            compressed_size: 30000,
+            crc32: 67890,
+            flags: 2, // Lz4
+            string_offset: offset2,
+            _padding: 0,
+        };
+
+        let manifest = FlatManifest {
+            total_files: 2,
+            total_chunks: 2,
+            total_original_bytes: 130000,
+            total_stored_bytes: 55000,
+            records: vec![r1, r2],
+            string_table,
+            uuid: [9u8; 16],
+        };
+
+        let serialized = manifest.serialize();
+        assert_eq!(&serialized[..4], b"NRA\x03");
+
+        let deserialized = FlatManifest::deserialize(&serialized).unwrap();
+        assert_eq!(deserialized.total_files, 2);
+        assert_eq!(deserialized.records[0].original_size, 50000);
+        assert_eq!(deserialized.records[1].compressed_size, 30000);
+
+        // Test zero-copy lookup
+        let found1 = FlatManifest::lookup_raw(&serialized, "file_1.png").unwrap();
+        assert_eq!(found1.block_offset, 1024);
+        assert_eq!(found1.string_offset, offset1);
+
+        let found2 = FlatManifest::lookup_raw(&serialized, "sub/file_2.jpg").unwrap();
+        assert_eq!(found2.block_offset, 4096);
+        assert_eq!(found2.string_offset, offset2);
+
+        assert!(FlatManifest::lookup_raw(&serialized, "not_found.png").is_none());
+
+        // Test string extraction
+        let name1 = FlatManifest::get_string_raw(&serialized, found1.string_offset).unwrap();
+        assert_eq!(name1, "file_1.png");
+
+        let name2 = FlatManifest::get_string_raw(&serialized, found2.string_offset).unwrap();
+        assert_eq!(name2, "sub/file_2.jpg");
+    }
 
     // ==================== Manifest (v1/v2 format) ====================
 

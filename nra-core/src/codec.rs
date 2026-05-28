@@ -12,17 +12,23 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Codec {
+    /// None: No compression. High-speed raw access.
+    None = 0x00,
     /// Zstd: Best compression ratio. Default for archival workloads.
     Zstd = 0x01,
     /// LZ4: ~3x faster decompression. Use for real-time inference pipelines.
     Lz4 = 0x02,
+    /// Dynamic: Automatically select codec per block based on entropy.
+    Dynamic = 0xFF,
 }
 
 impl Codec {
     pub fn from_tag(tag: u8) -> io::Result<Self> {
         match tag {
+            0x00 => Ok(Codec::None),
             0x01 => Ok(Codec::Zstd),
             0x02 => Ok(Codec::Lz4),
+            0xFF => Ok(Codec::Dynamic),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unknown codec tag: 0x{:02X}", tag),
@@ -35,9 +41,30 @@ impl Codec {
     }
 }
 
+/// Calculate Shannon entropy of a slice of bytes.
+pub fn calculate_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let len = data.len() as f64;
+    let mut entropy = 0.0;
+    for &count in &counts {
+        if count > 0 {
+            let p = count as f64 / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
 /// Compress data with the specified codec. Prepends a 1-byte codec tag.
 pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
     let compressed = match codec {
+        Codec::None => data.to_vec(),
         Codec::Zstd => {
             if let Some(dict) = dictionary {
                 let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
@@ -48,6 +75,10 @@ pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&
             }
         },
         Codec::Lz4 => lz4_flex::compress_prepend_size(data).to_vec(),
+        Codec::Dynamic => return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Codec::Dynamic must be resolved to a specific codec before calling compress",
+        )),
     };
     let mut out = Vec::with_capacity(1 + compressed.len());
     out.push(codec.tag());
@@ -65,10 +96,11 @@ pub fn decompress(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Vec<u8>>
 
     // Try to detect codec tag
     match Codec::from_tag(data[0]) {
+        Ok(Codec::None) => Ok(data[1..].to_vec()),
         Ok(Codec::Zstd) => decompress_zstd_safe(&data[1..], dictionary),
         Ok(Codec::Lz4) => decompress_lz4_safe(&data[1..]),
-        Err(_) => {
-            // No tag — legacy Zstd block (pre-codec era). Decompress as raw Zstd.
+        _ => {
+            // Fallback for legacy Zstd blocks (pre-codec era)
             decompress_zstd_safe(data, dictionary)
         }
     }
@@ -167,5 +199,23 @@ mod tests {
         // Legacy blocks don't have a tag, decompress should still work
         let decompressed = decompress(&raw_zstd, None).unwrap();
         assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn none_roundtrip() {
+        let original = b"Uncompressed data path! ".repeat(100);
+        let compressed = compress(&original, Codec::None, 0, None).unwrap();
+        assert_eq!(compressed[0], 0x00);
+        let decompressed = decompress(&compressed, None).unwrap();
+        assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn test_entropy() {
+        let low_entropy = vec![0u8; 100];
+        let high_entropy: Vec<u8> = (0..256).map(|i| i as u8).collect();
+        
+        assert_eq!(calculate_entropy(&low_entropy), 0.0);
+        assert!((calculate_entropy(&high_entropy) - 8.0).abs() < 1e-9);
     }
 }

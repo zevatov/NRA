@@ -125,7 +125,9 @@ def main():
     tar_path = os.path.join(tmp_dir, "dataset.tar")
     arrow_path = os.path.join(tmp_dir, "dataset_arrow")
     
-    cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "nra-cli"))
+    cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "release", "nra-cli"))
+    if not os.path.exists(cli_path):
+        cli_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "nra-cli"))
     if not os.path.exists(cli_path):
         # Fallback to release binary or try cargo build
         cli_path = "nra-cli"

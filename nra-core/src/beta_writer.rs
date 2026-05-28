@@ -13,6 +13,7 @@ use crate::manifest::{BetaChunkRecord, BetaFileRecord, BetaManifest};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::collections::HashMap;
 
 /// Target size for solid blocks before compression.
 const SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
@@ -117,7 +118,7 @@ impl BetaWriter {
     }
 
     #[must_use]
-    pub fn save<P: AsRef<Path>>(self, path: P) -> io::Result<()> {
+    pub fn save<P: AsRef<Path>>(mut self, path: P) -> io::Result<()> {
         let mut manifest = BetaManifest::new();
         manifest.summary.name = self.name.clone();
         manifest.summary.total_files = self.recipes.len() as u64;
@@ -127,10 +128,28 @@ impl BetaWriter {
         manifest.summary.encrypted = self.encryption_key.is_some();
 
         // === Phase 1: Group chunks into solid blocks ===
-        // Collect all unique chunks in order (zero-copy references to ChunkStore)
-        let all_chunks: Vec<(&[u8; 32], &[u8])> = self
+        // Collect all unique chunks (zero-copy references to ChunkStore)
+        let mut all_chunks: Vec<(&[u8; 32], &[u8])> = self
             .store
             .iter_ordered()
+            .collect();
+
+        // DNA Codon Packing: Sort chunks by Shannon entropy
+        let mut chunks_with_entropy: Vec<((&[u8; 32], &[u8]), f64)> = all_chunks
+            .into_iter()
+            .map(|(hash, data)| {
+                let entropy = codec::calculate_entropy(data);
+                ((hash, data), entropy)
+            })
+            .collect();
+
+        // Sort by entropy (stable sort to keep deterministic order for equal values)
+        chunks_with_entropy.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Reconstruct all_chunks in sorted order
+        let all_chunks: Vec<(&[u8; 32], &[u8])> = chunks_with_entropy
+            .into_iter()
+            .map(|(chunk, _)| chunk)
             .collect();
 
         // Group into blocks of ~SOLID_BLOCK_SIZE
@@ -158,12 +177,12 @@ impl BetaWriter {
         eprintln!("   Solid blocks:  {}", block_plans.len());
 
         // === Phase 2: Compress each block, record inner offsets ===
-        // For each block, concatenate raw chunks, compress, and track inner offsets.
         struct CompressedBlock {
             data: Vec<u8>,
             crc32: u32,
             // (chunk_global_idx, inner_offset_in_block, raw_chunk_size)
             entries: Vec<(usize, u64, u64)>,
+            codec: codec::Codec,
         }
 
         use rayon::prelude::*;
@@ -186,7 +205,21 @@ impl BetaWriter {
                     entries.push((ci, inner_offset, chunk_data.len() as u64));
                 }
 
-                let compressed = codec::compress(&raw_buffer, codec, zstd_level, dictionary).expect("Compression failed");
+                // Dynamic Codec selection & Phase Transition (LZ4 Hot-Swap)
+                let active_codec = if codec == codec::Codec::Dynamic {
+                    let entropy = codec::calculate_entropy(&raw_buffer);
+                    if entropy < 4.0 {
+                        codec::Codec::Zstd
+                    } else if entropy <= 6.5 {
+                        codec::Codec::Lz4
+                    } else {
+                        codec::Codec::None
+                    }
+                } else {
+                    codec
+                };
+
+                let compressed = codec::compress(&raw_buffer, active_codec, zstd_level, dictionary).expect("Compression failed");
                 
                 let data = if let Some(key) = encryption_key {
                     crypto::encrypt_block(&compressed, &key).expect("Encryption failed")
@@ -200,6 +233,7 @@ impl BetaWriter {
                     data,
                     crc32,
                     entries,
+                    codec: active_codec,
                 }
             })
             .collect();
@@ -208,6 +242,112 @@ impl BetaWriter {
 
         manifest.summary.total_stored_bytes = total_stored;
         eprintln!("   Stored bytes:  {:.2} MB (after dedup + solid Zstd)", total_stored as f64 / 1e6);
+
+        // Check if we can write FlatManifest (NRA\x03)
+        // All files must have exactly 1 chunk
+        let can_use_flat = self.recipes.iter().all(|r| r.chunk_hashes.len() == 1) && self.dictionary.is_none();
+
+        if can_use_flat {
+            // Sort recipes by file_id for O(log n) binary search in string table!
+            self.recipes.sort_by(|a, b| a.file_id.cmp(&b.file_id));
+
+            // Build string table
+            let mut string_table = Vec::new();
+            let mut string_offsets = Vec::new();
+            for recipe in &self.recipes {
+                let offset = string_table.len() as u32;
+                string_offsets.push(offset);
+                string_table.extend_from_slice(recipe.file_id.as_bytes());
+                string_table.push(0); // null terminator
+            }
+
+            let records_size = (self.recipes.len() * 72) as u64;
+            let manifest_size = 48 + records_size + string_table.len() as u64;
+
+            // Recompute block offsets
+            let block_sizes: Vec<u64> = compressed_blocks.iter().map(|b| b.data.len() as u64).collect();
+            let mut block_offsets = vec![0u64; block_sizes.len()];
+            let mut current_offset = HEADER_SIZE as u64 + manifest_size;
+            for (i, &size) in block_sizes.iter().enumerate() {
+                current_offset = (current_offset + 4095) & !4095;
+                block_offsets[i] = current_offset;
+                current_offset += size;
+            }
+
+            // Build chunk meta lookup
+            // chunk_hash -> (block_offset, inner_offset, compressed_size, crc32, codec)
+            let mut chunk_meta_lookup = HashMap::new();
+            for (block_idx, block) in compressed_blocks.iter().enumerate() {
+                for &(ci, inner_offset, _) in &block.entries {
+                    let hash = *all_chunks[ci].0;
+                    chunk_meta_lookup.insert(hash, (
+                        block_offsets[block_idx],
+                        inner_offset as u32,
+                        block.data.len() as u32,
+                        block.crc32,
+                        block.codec,
+                    ));
+                }
+            }
+
+            // Create flat file records
+            let mut records = Vec::new();
+            for (idx, recipe) in self.recipes.iter().enumerate() {
+                let chunk_hash = recipe.chunk_hashes[0];
+                let &(block_offset, inner_offset, compressed_size, crc32, active_codec) = chunk_meta_lookup.get(&chunk_hash).unwrap();
+                
+                let flags = active_codec.tag() as u32 | if encryption_key.is_some() { 0x100 } else { 0 };
+
+                records.push(crate::manifest::FlatFileRecord {
+                    hash: chunk_hash,
+                    block_offset,
+                    inner_offset,
+                    original_size: recipe.original_size as u32,
+                    compressed_size,
+                    crc32,
+                    flags,
+                    string_offset: string_offsets[idx],
+                    _padding: 0,
+                });
+            }
+
+            let uuid = crate::manifest::generate_uuid();
+            let flat_manifest = crate::manifest::FlatManifest {
+                total_files: self.recipes.len() as u32,
+                total_chunks: self.store.unique_chunk_count() as u32,
+                total_original_bytes: self.store.total_input_bytes,
+                total_stored_bytes: total_stored,
+                records,
+                string_table,
+                uuid,
+            };
+
+            let manifest_bytes = flat_manifest.serialize();
+            let header = NraHeader::new(manifest_bytes.len() as u64, HEADER_SIZE as u64 + manifest_bytes.len() as u64);
+
+            // Write flat manifest format
+            let file = File::create(path)?;
+            let mut writer = BufWriter::new(file);
+            writer.write_all(&header.to_bytes())?;
+            writer.write_all(&manifest_bytes)?;
+
+            // Write blocks with page alignment
+            let mut current_pos = HEADER_SIZE as u64 + manifest_bytes.len() as u64;
+            for block in &compressed_blocks {
+                let aligned_pos = (current_pos + 4095) & !4095;
+                let block_padding = aligned_pos - current_pos;
+                if block_padding > 0 {
+                    let padding = vec![0u8; block_padding as usize];
+                    writer.write_all(&padding)?;
+                }
+                writer.write_all(&block.data)?;
+                self.metrics.record_bytes_written(block.data.len());
+                current_pos = aligned_pos + block.data.len() as u64;
+            }
+            writer.flush()?;
+            eprintln!("   Metrics: {:?}", self.metrics.snapshot());
+            return Ok(());
+        }
 
         // === Phase 3: Build file records ===
         for recipe in &self.recipes {

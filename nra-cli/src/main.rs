@@ -63,7 +63,7 @@ enum Commands {
         #[arg(short, long, default_value = "Converted Dataset")]
         name: String,
 
-        /// Compression codec to use: "zstd" or "lz4"
+        /// Compression codec to use: "zstd", "lz4", "none" or "dynamic"
         #[arg(long, default_value = "zstd")]
         codec: String,
 
@@ -113,7 +113,7 @@ enum Commands {
         #[arg(long)]
         encrypt: bool,
 
-        /// Compression codec to use: "zstd" or "lz4"
+        /// Compression codec to use: "zstd", "lz4", "none" or "dynamic"
         #[arg(long, default_value = "zstd")]
         codec: String,
 
@@ -287,6 +287,8 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
     let codec = match codec_str.to_lowercase().as_str() {
         "lz4" => nra_core::codec::Codec::Lz4,
         "zstd" => nra_core::codec::Codec::Zstd,
+        "none" => nra_core::codec::Codec::None,
+        "dynamic" => nra_core::codec::Codec::Dynamic,
         _ => anyhow::bail!("Invalid codec: {}", codec_str),
     };
     writer.set_codec(codec);

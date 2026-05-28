@@ -14,6 +14,8 @@ pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_st
     let codec = match codec_str.to_lowercase().as_str() {
         "lz4" => nra_core::codec::Codec::Lz4,
         "zstd" => nra_core::codec::Codec::Zstd,
+        "none" => nra_core::codec::Codec::None,
+        "dynamic" => nra_core::codec::Codec::Dynamic,
         _ => anyhow::bail!("Invalid codec: {}", codec_str),
     };
     writer.set_codec(codec);

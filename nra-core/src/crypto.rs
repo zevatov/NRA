@@ -73,6 +73,38 @@ pub fn decrypt_block(data: &[u8], key: &[u8; 32]) -> io::Result<Vec<u8>> {
         ))
 }
 
+/// Decrypt a block in-place using a pre-allocated vector to avoid allocations in the heap.
+pub fn decrypt_block_inplace(
+    data: &[u8],
+    key: &[u8; 32],
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
+    if data.len() < NONCE_SIZE + 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Encrypted block too short (missing nonce or auth tag)",
+        ));
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid key: {}", e)))?;
+
+    let nonce = Nonce::from_slice(&data[..NONCE_SIZE]);
+    let ciphertext = &data[NONCE_SIZE..];
+
+    buffer.clear();
+    buffer.extend_from_slice(ciphertext);
+
+    use aes_gcm::aead::AeadInPlace;
+    cipher.decrypt_in_place(nonce, &[], buffer)
+        .map_err(|_| io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Decryption failed: invalid key or corrupted data (auth tag mismatch)",
+        ))?;
+
+    Ok(())
+}
+
 /// Load encryption key from environment variable `NRA_ENCRYPTION_KEY`.
 /// Expects a 64-character hex string (32 bytes).
 pub fn key_from_env() -> io::Result<Option<[u8; 32]>> {

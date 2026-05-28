@@ -6,6 +6,19 @@ __version__ = "1.6.0"
 
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 
+# Lazy JAX / TensorFlow exports to avoid dependency crashes
+def NRAJaxDataset(*args, **kwargs):
+    from .tf_jax import NRAJaxDataset as _NRAJaxDataset
+    return _NRAJaxDataset(*args, **kwargs)
+
+def NRAJaxIterableDataset(*args, **kwargs):
+    from .tf_jax import NRAJaxIterableDataset as _NRAJaxIterableDataset
+    return _NRAJaxIterableDataset(*args, **kwargs)
+
+def NRATfDataset(*args, **kwargs):
+    from .tf_jax import NRATfDataset as _NRATfDataset
+    return _NRATfDataset(*args, **kwargs)
+
 def load(archive_path, split="train", streaming=False):
     """
     Load NRA archive as HuggingFace Dataset.
