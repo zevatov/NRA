@@ -96,6 +96,20 @@ fn is_compressed_file(file_name: &str) -> bool {
     lower.ends_with(".tar.gz")
 }
 
+pub fn chunk_data_raw(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
+    let hash: [u8; 32] = blake3::hash(data).into();
+    let recipe = FileRecipe {
+        file_id: file_id.to_string(),
+        original_size: data.len() as u64,
+        chunk_hashes: vec![hash],
+    };
+    let chunks = vec![Chunk {
+        hash,
+        data: data.to_vec(),
+    }];
+    (recipe, chunks)
+}
+
 pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
     let mut chunk_hashes = Vec::new();
     let mut chunks = Vec::new();

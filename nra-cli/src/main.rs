@@ -70,6 +70,10 @@ enum Commands {
         /// Zstd compression level (1-22), only used if codec is zstd
         #[arg(long, default_value = "3")]
         zstd_level: i32,
+
+        /// Store files without compression (raw mode) for maximum read speed on NVMe
+        #[arg(long)]
+        raw_mode: bool,
     },
     /// Mount an .nra archive as a local filesystem (requires FUSE)
     Mount {
@@ -124,6 +128,10 @@ enum Commands {
         /// Train a Zstd dictionary for better compression of small files
         #[arg(long)]
         dictionary: bool,
+
+        /// Store files without compression (raw mode) for maximum read speed on NVMe
+        #[arg(long)]
+        raw_mode: bool,
     },
     /// Stream a specific file from a remote BETA archive over HTTP
     StreamBeta {
@@ -274,7 +282,7 @@ fn info_archive(input: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: &str, zstd_level: i32, use_dictionary: bool) -> Result<()> {
+fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: &str, zstd_level: i32, use_dictionary: bool, raw_mode: bool) -> Result<()> {
     if !input.is_dir() {
         anyhow::bail!("Input must be a directory");
     }
@@ -283,6 +291,7 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
 
     let mut writer = BetaWriter::new();
     writer.set_name(name);
+    writer.set_raw_mode(raw_mode);
     
     let codec = match codec_str.to_lowercase().as_str() {
         "lz4" => nra_core::codec::Codec::Lz4,
@@ -291,7 +300,9 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
         "dynamic" => nra_core::codec::Codec::Dynamic,
         _ => anyhow::bail!("Invalid codec: {}", codec_str),
     };
-    writer.set_codec(codec);
+    if !raw_mode {
+        writer.set_codec(codec);
+    }
     writer.set_zstd_level(zstd_level);
 
     if encrypt {
@@ -326,7 +337,11 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
             .map(|path| {
                 let file_name = path.file_name().unwrap().to_string_lossy().to_string();
                 let data = fs::read(path).unwrap_or_default();
-                nra_core::dedup::chunk_data(&file_name, &data)
+                if raw_mode {
+                    nra_core::dedup::chunk_data_raw(&file_name, &data)
+                } else {
+                    nra_core::dedup::chunk_data(&file_name, &data)
+                }
             })
             .collect();
 
@@ -401,13 +416,13 @@ fn main() -> Result<()> {
         } => pack_dir(&input, &output, &name, &optimize_for)?,
         Commands::Unpack { input, output } => unpack_archive(&input, &output)?,
         Commands::Info { input } => info_archive(&input)?,
-        Commands::Convert { input, output, name, codec, zstd_level } => {
-            converter::convert_archive(&input, &output, &name, &codec, zstd_level)?
+        Commands::Convert { input, output, name, codec, zstd_level, raw_mode } => {
+            converter::convert_archive(&input, &output, &name, &codec, zstd_level, raw_mode)?
         },
         Commands::Mount { input, mountpoint } => mount_archive(&input, &mountpoint)?,
         Commands::Append { input, archive, encrypt } => append_archive(&input, &archive, encrypt)?,
-        Commands::PackBeta { input, output, name, encrypt, codec, zstd_level, dictionary } => {
-            pack_beta(&input, &output, &name, encrypt, &codec, zstd_level, dictionary)?
+        Commands::PackBeta { input, output, name, encrypt, codec, zstd_level, dictionary, raw_mode } => {
+            pack_beta(&input, &output, &name, encrypt, &codec, zstd_level, dictionary, raw_mode)?
         },
         Commands::StreamBeta { url, file_id, output } => stream_beta(&url, &file_id, output)?,
         Commands::UnpackBeta { input, output } => unpack_beta(&input, &output)?,

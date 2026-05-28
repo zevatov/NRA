@@ -46,6 +46,8 @@ pub struct BetaReader {
     prefetch: std::sync::Mutex<PrefetchInner>,
     prefetch_lookahead: std::sync::atomic::AtomicUsize,
     shm_cache: Option<Arc<ShmBlockCache>>,
+    prefetch_version: std::sync::atomic::AtomicU64,
+    prefetch_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -209,6 +211,8 @@ impl BetaReader {
             }),
             prefetch_lookahead: std::sync::atomic::AtomicUsize::new(16),
             shm_cache,
+            prefetch_version: std::sync::atomic::AtomicU64::new(0),
+            prefetch_thread: std::sync::Mutex::new(None),
         };
         reader.adjust_lookahead_based_on_ram();
         Ok(reader)
@@ -370,6 +374,20 @@ impl BetaReader {
         }
 
         if let Some(ref shm) = self.shm_cache {
+            if let Some(data) = shm.read_quantum(block_offset) {
+                self.metrics.record_cache_hit();
+                let block = Arc::new(data);
+                let mut cache = self.cache.lock().unwrap();
+                if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
+                    if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
+                        cache.block_cache.remove(&oldest_offset);
+                        cache.block_cache_order.remove(0);
+                    }
+                }
+                cache.block_cache_order.push(block_offset);
+                cache.block_cache.insert(block_offset, block.clone());
+                return Ok(block);
+            }
             if let Some(data) = shm.read_block(block_offset) {
                 self.metrics.record_cache_hit();
                 let block = Arc::new(data);
@@ -489,6 +507,11 @@ impl BetaReader {
 
         let shm = self.shm_cache.clone();
         if let Some(shm) = shm {
+            if let Some(chunk_data) = shm.read_quantum_chunk(block_offset, inner_offset, original_size) {
+                self.metrics.record_cache_hit();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(chunk_data);
+            }
             if let Some(chunk_data) = shm.read_block_chunk(block_offset, inner_offset, original_size) {
                 self.metrics.record_cache_hit();
                 self.metrics.record_chunk_read(original_size as u64);
@@ -496,6 +519,10 @@ impl BetaReader {
             }
             self.metrics.record_cache_miss();
             self.ensure_block_loaded(block_offset)?;
+            if let Some(chunk_data) = shm.read_quantum_chunk(block_offset, inner_offset, original_size) {
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(chunk_data);
+            }
             if let Some(chunk_data) = shm.read_block_chunk(block_offset, inner_offset, original_size) {
                 self.metrics.record_chunk_read(original_size as u64);
                 return Ok(chunk_data);
@@ -558,6 +585,11 @@ impl BetaReader {
 
         let shm = self.shm_cache.clone();
         if let Some(shm) = shm {
+            if shm.read_quantum_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
+                self.metrics.record_cache_hit();
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(original_size);
+            }
             if shm.read_block_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
                 self.metrics.record_cache_hit();
                 self.metrics.record_chunk_read(original_size as u64);
@@ -565,6 +597,10 @@ impl BetaReader {
             }
             self.metrics.record_cache_miss();
             self.ensure_block_loaded(block_offset)?;
+            if shm.read_quantum_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
+                self.metrics.record_chunk_read(original_size as u64);
+                return Ok(original_size);
+            }
             if shm.read_block_chunk_into(block_offset, inner_offset, original_size, &mut out[..original_size]) {
                 self.metrics.record_chunk_read(original_size as u64);
                 return Ok(original_size);
@@ -689,13 +725,75 @@ impl BetaReader {
     }
 
     pub fn set_prefetch_schedule(&self, schedule: Vec<String>) {
-        {
+        let version = {
             let mut prefetch = self.prefetch.lock().unwrap();
             prefetch.schedule = schedule;
             prefetch.current_idx = 0;
             prefetch.prefetching_offsets.clear();
             self.advise_next_lookahead_locked(&prefetch);
+            
+            // Increment version to stop any currently running prefetch thread
+            self.prefetch_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        };
+
+        // Stop the old thread if any
+        {
+            let mut lock = self.prefetch_thread.lock().unwrap();
+            if let Some(handle) = lock.take() {
+                let _ = handle.join();
+            }
         }
+
+        let self_ptr = self as *const Self as usize;
+        let shm_cache_opt = self.shm_cache.clone();
+
+        let handle = std::thread::spawn(move || {
+            let reader = unsafe { &*(self_ptr as *const Self) };
+            
+            loop {
+                // Check if cancelled
+                if reader.prefetch_version.load(std::sync::atomic::Ordering::SeqCst) != version {
+                    break;
+                }
+                
+                let next_offset = reader.next_prefetch_offset();
+                let Some(block_offset) = next_offset else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+
+                let should_decompress = if let Some(ref shm) = shm_cache_opt {
+                    shm.try_register_decompression_job(block_offset)
+                } else {
+                    true
+                };
+
+                if !should_decompress {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    reader.cancel_prefetch(block_offset);
+                    continue;
+                }
+
+                if let Err(e) = reader.ensure_block_loaded(block_offset) {
+                    eprintln!("⚠️ Prefetch decompression failed for block at offset {}: {}", block_offset, e);
+                } else {
+                    if let Some(ref shm) = shm_cache_opt {
+                        if let Some(block) = {
+                            let cache = reader.cache.lock().unwrap();
+                            cache.block_cache.get(&block_offset).cloned()
+                        } {
+                            shm.write_quantum(block_offset, &block);
+                        }
+                    }
+                }
+
+                if let Some(ref shm) = shm_cache_opt {
+                    shm.finish_decompression_job(block_offset);
+                }
+            }
+        });
+
+        *self.prefetch_thread.lock().unwrap() = Some(handle);
     }
 
     pub fn set_prefetch_lookahead(&self, lookahead: usize) {
@@ -921,6 +1019,19 @@ impl BetaReader {
     }
 }
 
+impl Drop for BetaReader {
+    fn drop(&mut self) {
+        // Increment version to signal background thread to exit immediately
+        self.prefetch_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Join the background thread if it exists
+        if let Ok(mut lock) = self.prefetch_thread.lock() {
+            if let Some(handle) = lock.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,6 +1070,109 @@ mod tests {
 
         let data = reader.read_file("data.bin").unwrap();
         assert_eq!(data, [0xDE, 0xAD, 0xBE, 0xEF].repeat(2048));
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn beta_raw_mode_roundtrip() {
+        let dir = temp_archive_path("nra_beta_raw_roundtrip");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Beta Raw Test Archive");
+        writer.set_raw_mode(true);
+        writer.add_file("hello.txt", b"Hello, NRA RAW MODE! No compression used.");
+        writer.add_file("data.bin", &[0x11, 0x22, 0x33, 0x44].repeat(2048));
+        writer.save(&dir).unwrap();
+
+        let mut reader = BetaReader::open(&dir).unwrap();
+        assert_eq!(reader.manifest().summary.total_files, 2);
+
+        let hello = reader.read_file("hello.txt").unwrap();
+        assert_eq!(&hello, b"Hello, NRA RAW MODE! No compression used.");
+
+        let data = reader.read_file("data.bin").unwrap();
+        assert_eq!(data, [0x11, 0x22, 0x33, 0x44].repeat(2048));
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_quantum_superposition_buffer_read() {
+        let dir = temp_archive_path("nra_beta_quantum_test");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Beta Quantum Test Archive");
+        writer.add_file("hello.txt", b"Hello, NRA QUANTUM SUPERPOSITION BUFFER!");
+        writer.save(&dir).unwrap();
+
+        let reader = BetaReader::open(&dir).unwrap();
+        assert_eq!(reader.manifest().summary.total_files, 1);
+
+        // Call set_prefetch_schedule to trigger background decompression
+        reader.set_prefetch_schedule(vec!["hello.txt".to_string()]);
+
+        // Sleep briefly for background thread to run
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Verify that the block was decompressed into the Quantum Buffer in SHM!
+        if let Some(ref shm) = reader.shm_cache {
+            // Find block offset of hello.txt
+            let block_offset = if let Some((offset, size)) = reader.flat_manifest_bytes {
+                let manifest_buf = &reader.mmap[offset..offset + size];
+                let r = crate::manifest::FlatManifest::lookup_raw(manifest_buf, "hello.txt").unwrap();
+                r.block_offset
+            } else {
+                let idx = *reader.file_index.get("hello.txt").unwrap();
+                let hash = &reader.manifest().files[idx].chunks[0];
+                let chunk_idx = *reader.chunk_index.get(hash).unwrap();
+                reader.manifest().chunk_table[chunk_idx].offset
+            };
+
+            let quantum_data = shm.read_quantum(block_offset).expect("Block should be prefetched into Quantum Buffer!");
+            assert!(!quantum_data.is_empty());
+        }
+
+        // Read hello.txt
+        let hello = reader.read_file("hello.txt").unwrap();
+        assert_eq!(&hello, b"Hello, NRA QUANTUM SUPERPOSITION BUFFER!");
+
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn test_mycelium_coordination_read() {
+        let dir = temp_archive_path("nra_beta_mycelium_test");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Beta Mycelium Test Archive");
+        writer.add_file("hello.txt", b"Hello, NRA MYCELIUM COORD!");
+        writer.save(&dir).unwrap();
+
+        let reader1 = BetaReader::open(&dir).unwrap();
+        let reader2 = BetaReader::open(&dir).unwrap();
+
+        // If both opened successfully and use POSIX SHM, they should share the segment!
+        if let (Some(shm1), Some(shm2)) = (&reader1.shm_cache, &reader2.shm_cache) {
+            let dummy_offset = 99999u64;
+
+            // Worker 1 registers decompression job
+            let claim1 = shm1.try_register_decompression_job(dummy_offset);
+            assert!(claim1);
+
+            // Worker 2 tries to register same job: fails
+            let claim2 = shm2.try_register_decompression_job(dummy_offset);
+            assert!(!claim2);
+
+            // Worker 1 finishes job
+            shm1.finish_decompression_job(dummy_offset);
+
+            // Worker 2 can now claim it
+            let claim3 = shm2.try_register_decompression_job(dummy_offset);
+            assert!(claim3);
+
+            shm2.finish_decompression_job(dummy_offset);
+        }
 
         std::fs::remove_file(&dir).ok();
     }

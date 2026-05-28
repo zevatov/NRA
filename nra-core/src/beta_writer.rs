@@ -31,6 +31,7 @@ pub struct BetaWriter {
     zstd_level: i32,
     pub metrics: Metrics,
     dictionary: Option<Vec<u8>>,
+    pub raw_mode: bool,
 }
 
 impl Default for BetaWriter {
@@ -50,6 +51,14 @@ impl BetaWriter {
             zstd_level: 3,
             metrics: Metrics::new(),
             dictionary: None,
+            raw_mode: false,
+        }
+    }
+
+    pub fn set_raw_mode(&mut self, enabled: bool) {
+        self.raw_mode = enabled;
+        if enabled {
+            self.codec = Codec::None;
         }
     }
 
@@ -94,7 +103,13 @@ impl BetaWriter {
     }
 
     pub fn add_file(&mut self, id: &str, data: &[u8]) {
-        let recipe = self.store.ingest(id, data);
+        let recipe = if self.raw_mode {
+            let (recipe, chunks) = crate::dedup::chunk_data_raw(id, data);
+            self.store.ingest_chunks(&recipe, chunks);
+            recipe
+        } else {
+            self.store.ingest(id, data)
+        };
         self.recipes.push(recipe);
     }
 

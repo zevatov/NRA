@@ -7,9 +7,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_str: &str, zstd_level: i32) -> Result<()> {
+pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_str: &str, zstd_level: i32, raw_mode: bool) -> Result<()> {
     let mut writer = BetaWriter::new();
     writer.set_name(archive_name);
+    writer.set_raw_mode(raw_mode);
     
     let codec = match codec_str.to_lowercase().as_str() {
         "lz4" => nra_core::codec::Codec::Lz4,
@@ -18,7 +19,9 @@ pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_st
         "dynamic" => nra_core::codec::Codec::Dynamic,
         _ => anyhow::bail!("Invalid codec: {}", codec_str),
     };
-    writer.set_codec(codec);
+    if !raw_mode {
+        writer.set_codec(codec);
+    }
     writer.set_zstd_level(zstd_level);
 
     println!("🔄 Converting archive: {:?}", input);
@@ -27,9 +30,9 @@ pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_st
     let name = input.to_string_lossy().to_lowercase();
 
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar") {
-        convert_tar(input, &mut writer)?;
+        convert_tar(input, &mut writer, raw_mode)?;
     } else if name.ends_with(".zip") {
-        convert_zip(input, &mut writer)?;
+        convert_zip(input, &mut writer, raw_mode)?;
     } else {
         anyhow::bail!("Unsupported archive format. Supported: .tar, .tar.gz, .tgz, .zip");
     }
@@ -42,7 +45,7 @@ pub fn convert_archive(input: &Path, output: &Path, archive_name: &str, codec_st
     Ok(())
 }
 
-fn convert_tar(input: &Path, writer: &mut BetaWriter) -> Result<()> {
+fn convert_tar(input: &Path, writer: &mut BetaWriter, raw_mode: bool) -> Result<()> {
     let file = File::open(input).context("Failed to open input archive")?;
     
     let is_gz = input.extension().unwrap_or_default() == "gz" || input.extension().unwrap_or_default() == "tgz";
@@ -67,19 +70,19 @@ fn convert_tar(input: &Path, writer: &mut BetaWriter) -> Result<()> {
             batch.push((path, data));
 
             if batch.len() >= batch_size {
-                process_batch(writer, &mut batch);
+                process_batch(writer, &mut batch, raw_mode);
             }
         }
     }
 
     if !batch.is_empty() {
-        process_batch(writer, &mut batch);
+        process_batch(writer, &mut batch, raw_mode);
     }
 
     Ok(())
 }
 
-fn convert_zip(input: &Path, writer: &mut BetaWriter) -> Result<()> {
+fn convert_zip(input: &Path, writer: &mut BetaWriter, raw_mode: bool) -> Result<()> {
     let file = File::open(input).context("Failed to open input zip")?;
     let mut archive = zip::ZipArchive::new(file)?;
 
@@ -96,23 +99,27 @@ fn convert_zip(input: &Path, writer: &mut BetaWriter) -> Result<()> {
             batch.push((path, data));
 
             if batch.len() >= batch_size {
-                process_batch(writer, &mut batch);
+                process_batch(writer, &mut batch, raw_mode);
             }
         }
     }
 
     if !batch.is_empty() {
-        process_batch(writer, &mut batch);
+        process_batch(writer, &mut batch, raw_mode);
     }
 
     Ok(())
 }
 
-fn process_batch(writer: &mut BetaWriter, batch: &mut Vec<(String, Vec<u8>)>) {
+fn process_batch(writer: &mut BetaWriter, batch: &mut Vec<(String, Vec<u8>)>, raw_mode: bool) {
     // 1. Process chunks in parallel using Rayon
     let prechunked: Vec<_> = batch.par_iter()
         .map(|(path, data)| {
-            chunk_data(path, data)
+            if raw_mode {
+                nra_core::dedup::chunk_data_raw(path, data)
+            } else {
+                nra_core::dedup::chunk_data(path, data)
+            }
         })
         .collect();
 

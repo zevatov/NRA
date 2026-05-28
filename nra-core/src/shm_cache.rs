@@ -13,7 +13,10 @@ const MAGIC: u64 = 0x4E52415F53484D5F; // "NRA_SHM_"
 const NUM_SLOTS: usize = 64;
 const SLOT_SIZE: usize = 4 * 1024 * 1024; // 4 MB
 const HEADERS_TOTAL_SIZE: usize = 8192; // 2 physical memory pages
-pub const TOTAL_SHM_SIZE: usize = HEADERS_TOTAL_SIZE + NUM_SLOTS * SLOT_SIZE;
+
+const QUANTUM_NUM_SLOTS: usize = 8;
+const QUANTUM_SLOTS_START: usize = HEADERS_TOTAL_SIZE + NUM_SLOTS * SLOT_SIZE;
+pub const TOTAL_SHM_SIZE: usize = QUANTUM_SLOTS_START + QUANTUM_NUM_SLOTS * SLOT_SIZE;
 
 const STATE_EMPTY: u32 = 0;
 const STATE_WRITING: u32 = 1;
@@ -38,6 +41,24 @@ struct SlotHeader {
     write_start_time: AtomicU64,
     last_access: AtomicU64,
     _unused: [u8; 24],
+}
+
+#[repr(C)]
+struct QuantumHeader {
+    head: AtomicU32,
+    tail: AtomicU32,
+    block_offsets: [AtomicU64; 8],
+    states: [AtomicU32; 8], // 0: Empty, 1: Writing, 2: Valid
+    sizes: [AtomicU32; 8],
+    write_start_time: [AtomicU64; 8],
+}
+
+#[repr(C)]
+struct ActiveJob {
+    block_offset: AtomicU64,
+    status: AtomicU32,      // 0: Empty, 1: Active
+    start_time: AtomicU64,
+    _padding: u32,
 }
 
 /// A cross-process, lock-free block cache implemented in POSIX Shared Memory.
@@ -150,6 +171,25 @@ impl ShmBlockCache {
                     slot.write_start_time.store(0, Ordering::Relaxed);
                     slot.last_access.store(0, Ordering::Relaxed);
                 }
+
+                // Zero out quantum header
+                let q_hdr = cache.quantum_header();
+                q_hdr.head.store(0, Ordering::Relaxed);
+                q_hdr.tail.store(0, Ordering::Relaxed);
+                for i in 0..8 {
+                    q_hdr.block_offsets[i].store(0, Ordering::Relaxed);
+                    q_hdr.states[i].store(0, Ordering::Relaxed);
+                    q_hdr.sizes[i].store(0, Ordering::Relaxed);
+                    q_hdr.write_start_time[i].store(0, Ordering::Relaxed);
+                }
+
+                // Zero out active decompression jobs
+                let jobs = cache.active_jobs();
+                for job in jobs {
+                    job.block_offset.store(0, Ordering::Relaxed);
+                    job.status.store(0, Ordering::Relaxed);
+                    job.start_time.store(0, Ordering::Relaxed);
+                }
             }
         } else {
             // Wait for creator to finish writing magic
@@ -214,6 +254,264 @@ impl ShmBlockCache {
             std::slice::from_raw_parts_mut(ptr, SLOT_SIZE)
         }
     }
+
+    fn quantum_header(&self) -> &QuantumHeader {
+        unsafe {
+            let ptr = self.addr.add(4160) as *const QuantumHeader;
+            &*ptr
+        }
+    }
+
+    fn active_jobs(&self) -> &[ActiveJob] {
+        unsafe {
+            let ptr = self.addr.add(4160 + std::mem::size_of::<QuantumHeader>()) as *const ActiveJob;
+            std::slice::from_raw_parts(ptr, 64)
+        }
+    }
+
+    /// Read a decompressed block from the quantum cache.
+    pub fn read_quantum(&self, block_offset: u64) -> Option<Vec<u8>> {
+        let q_hdr = self.quantum_header();
+        for i in 0..8 {
+            if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset {
+                let mut state = q_hdr.states[i].load(Ordering::Acquire);
+                let start_wait = Instant::now();
+
+                // If currently being written, wait with timeout
+                while state == STATE_WRITING {
+                    if start_wait.elapsed() > Duration::from_secs(5) {
+                        let _ = q_hdr.states[i].compare_exchange(
+                            STATE_WRITING,
+                            STATE_EMPTY,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        return None;
+                    }
+                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(2));
+                    state = q_hdr.states[i].load(Ordering::Acquire);
+                }
+
+                if state == STATE_VALID {
+                    if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset
+                        && q_hdr.states[i].load(Ordering::Acquire) == STATE_VALID
+                    {
+                        let size = q_hdr.sizes[i].load(Ordering::Acquire) as usize;
+                        unsafe {
+                            let ptr = self.addr.add(QUANTUM_SLOTS_START + i * SLOT_SIZE);
+                            let data = std::slice::from_raw_parts(ptr, size);
+                            return Some(data.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Read a specific chunk from a cached block in quantum buffer.
+    pub fn read_quantum_chunk(&self, block_offset: u64, inner_offset: usize, length: usize) -> Option<Vec<u8>> {
+        let q_hdr = self.quantum_header();
+        for i in 0..8 {
+            if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset {
+                let mut state = q_hdr.states[i].load(Ordering::Acquire);
+                let start_wait = Instant::now();
+
+                while state == STATE_WRITING {
+                    if start_wait.elapsed() > Duration::from_secs(5) {
+                        let _ = q_hdr.states[i].compare_exchange(
+                            STATE_WRITING,
+                            STATE_EMPTY,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        return None;
+                    }
+                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(2));
+                    state = q_hdr.states[i].load(Ordering::Acquire);
+                }
+
+                if state == STATE_VALID {
+                    if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset
+                        && q_hdr.states[i].load(Ordering::Acquire) == STATE_VALID
+                    {
+                        let size = q_hdr.sizes[i].load(Ordering::Acquire) as usize;
+                        let end = inner_offset + length;
+                        if end <= size {
+                            unsafe {
+                                let ptr = self.addr.add(QUANTUM_SLOTS_START + i * SLOT_SIZE + inner_offset);
+                                let data = std::slice::from_raw_parts(ptr, length);
+                                return Some(data.to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Read a specific chunk from a cached block in quantum buffer directly into the output slice.
+    pub fn read_quantum_chunk_into(&self, block_offset: u64, inner_offset: usize, length: usize, out: &mut [u8]) -> bool {
+        assert!(out.len() >= length);
+        let q_hdr = self.quantum_header();
+        for i in 0..8 {
+            if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset {
+                let mut state = q_hdr.states[i].load(Ordering::Acquire);
+                let start_wait = Instant::now();
+
+                while state == STATE_WRITING {
+                    if start_wait.elapsed() > Duration::from_secs(5) {
+                        let _ = q_hdr.states[i].compare_exchange(
+                            STATE_WRITING,
+                            STATE_EMPTY,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        return false;
+                    }
+                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(2));
+                    state = q_hdr.states[i].load(Ordering::Acquire);
+                }
+
+                if state == STATE_VALID {
+                    if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset
+                        && q_hdr.states[i].load(Ordering::Acquire) == STATE_VALID
+                    {
+                        let size = q_hdr.sizes[i].load(Ordering::Acquire) as usize;
+                        let end = inner_offset + length;
+                        if end <= size {
+                            unsafe {
+                                let ptr = self.addr.add(QUANTUM_SLOTS_START + i * SLOT_SIZE + inner_offset);
+                                out[..length].copy_from_slice(std::slice::from_raw_parts(ptr, length));
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Write a decompressed block to the quantum cache.
+    pub fn write_quantum(&self, block_offset: u64, data: &[u8]) -> bool {
+        let q_hdr = self.quantum_header();
+        
+        // 1. Verify it wasn't already written by someone else in the quantum cache
+        for i in 0..8 {
+            if q_hdr.block_offsets[i].load(Ordering::Acquire) == block_offset
+                && q_hdr.states[i].load(Ordering::Acquire) == STATE_VALID
+            {
+                return true;
+            }
+        }
+
+        // 2. FIFO allocation: advance tail atomically
+        let idx = (q_hdr.tail.fetch_add(1, Ordering::SeqCst) % 8) as usize;
+
+        // Try to transition state to WRITING
+        let prev_state = q_hdr.states[idx].load(Ordering::Acquire);
+        if q_hdr.states[idx].compare_exchange(
+            prev_state,
+            STATE_WRITING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ).is_ok() {
+            unsafe {
+                let ptr = self.addr.add(QUANTUM_SLOTS_START + idx * SLOT_SIZE);
+                let dest = std::slice::from_raw_parts_mut(ptr, SLOT_SIZE);
+                let len = data.len().min(SLOT_SIZE);
+                dest[..len].copy_from_slice(&data[..len]);
+
+                q_hdr.block_offsets[idx].store(block_offset, Ordering::Release);
+                q_hdr.sizes[idx].store(len as u32, Ordering::Release);
+                q_hdr.write_start_time[idx].store(get_monotonic_secs(), Ordering::Release);
+                q_hdr.states[idx].store(STATE_VALID, Ordering::Release);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Register an active decompression job.
+    /// Returns `true` if this process successfully claimed the job,
+    /// or `false` if another worker is already decompressing it.
+    pub fn try_register_decompression_job(&self, block_offset: u64) -> bool {
+        let jobs = self.active_jobs();
+        
+        // First check if a job for this block is already active
+        for i in 0..64 {
+            let job = &jobs[i];
+            if job.block_offset.load(Ordering::Acquire) == block_offset {
+                let status = job.status.load(Ordering::Acquire);
+                if status == 1 {
+                    // Check for timeout (e.g., 5 seconds)
+                    let start = job.start_time.load(Ordering::Acquire);
+                    let now = get_monotonic_secs();
+                    if now >= start && now - start > 5 {
+                        // Reset/hijack: Try to update start time to now
+                        if job.start_time.compare_exchange(
+                            start,
+                            now,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ).is_ok() {
+                            return true; // We hijacked it!
+                        }
+                    }
+                    return false; // Another worker is actively decompressing it
+                }
+            }
+        }
+
+        // Find an empty slot and claim it
+        loop {
+            let mut empty_idx = None;
+            for i in 0..64 {
+                if jobs[i].status.load(Ordering::Acquire) == 0 {
+                    empty_idx = Some(i);
+                    break;
+                }
+            }
+
+            let Some(idx) = empty_idx else {
+                // No empty slots, wait and try again
+                std::thread::yield_now();
+                continue;
+            };
+
+            let job = &jobs[idx];
+            if job.status.compare_exchange(
+                0,
+                1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ).is_ok() {
+                job.block_offset.store(block_offset, Ordering::Release);
+                job.start_time.store(get_monotonic_secs(), Ordering::Release);
+                return true; // Claimed successfully!
+            }
+        }
+    }
+
+    /// Complete an active decompression job.
+    pub fn finish_decompression_job(&self, block_offset: u64) {
+        let jobs = self.active_jobs();
+        for i in 0..64 {
+            let job = &jobs[i];
+            if job.block_offset.load(Ordering::Acquire) == block_offset
+                && job.status.load(Ordering::Acquire) == 1
+            {
+                job.status.store(0, Ordering::Release);
+                break;
+            }
+        }
+    }
+
 
     /// Read a decompressed block from the shared memory cache.
     ///
@@ -508,6 +806,64 @@ mod tests {
         assert_eq!(chunk, vec![0x42u8; 50]);
 
         // Clean up
+        let _ = ShmBlockCache::unlink(name);
+    }
+
+    #[test]
+    fn test_quantum_superposition_buffer() {
+        let name = "nra_test_quantum_cache";
+        let _ = ShmBlockCache::unlink(name);
+
+        let cache = ShmBlockCache::open(name).unwrap();
+
+        // 1. Write quantum block
+        let data = vec![0x99u8; 512 * 1024]; // 512 KB
+        let offset = 8192u64;
+        let success = cache.write_quantum(offset, &data);
+        assert!(success);
+
+        // 2. Read it back
+        let read = cache.read_quantum(offset).unwrap();
+        assert_eq!(read, data);
+
+        // 3. Read chunk
+        let chunk = cache.read_quantum_chunk(offset, 10, 20).unwrap();
+        assert_eq!(chunk, vec![0x99u8; 20]);
+
+        // 4. Read chunk into
+        let mut out = vec![0u8; 20];
+        let ok = cache.read_quantum_chunk_into(offset, 10, 20, &mut out);
+        assert!(ok);
+        assert_eq!(out, vec![0x99u8; 20]);
+
+        let _ = ShmBlockCache::unlink(name);
+    }
+
+    #[test]
+    fn test_mycelium_coordination() {
+        let name = "nra_test_mycelium";
+        let _ = ShmBlockCache::unlink(name);
+
+        let cache = ShmBlockCache::open(name).unwrap();
+
+        let block_offset = 12345u64;
+
+        // 1. First worker tries to claim decompression job: succeeds
+        let first_claim = cache.try_register_decompression_job(block_offset);
+        assert!(first_claim);
+
+        // 2. Second worker tries to claim decompression job: fails (already running)
+        let second_claim = cache.try_register_decompression_job(block_offset);
+        assert!(!second_claim);
+
+        // 3. First worker finishes decompression job
+        cache.finish_decompression_job(block_offset);
+
+        // 4. Job can now be claimed again or status is idle
+        let third_claim = cache.try_register_decompression_job(block_offset);
+        assert!(third_claim);
+
+        cache.finish_decompression_job(block_offset);
         let _ = ShmBlockCache::unlink(name);
     }
 }
