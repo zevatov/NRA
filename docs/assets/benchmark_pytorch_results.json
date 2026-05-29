@@ -1,138 +1,138 @@
 {
     "nra_map_bytes": {
         "0": {
-            "cold_start_sec": 0.03541684150695801,
-            "epoch_time_sec": 0.06030702590942383,
-            "throughput_fps": 24872.723822475942
+            "cold_start_sec": 0.018292903900146484,
+            "epoch_time_sec": 0.04581093788146973,
+            "throughput_fps": 32743.272008118867
         },
         "2": {
-            "cold_start_sec": 1.5840308666229248,
-            "epoch_time_sec": 0.4834001064300537,
-            "throughput_fps": 3103.019589874759
+            "cold_start_sec": 1.4453389644622803,
+            "epoch_time_sec": 0.4401543140411377,
+            "throughput_fps": 3407.895713274338
         },
         "4": {
-            "cold_start_sec": 1.6547589302062988,
-            "epoch_time_sec": 0.4397571086883545,
-            "throughput_fps": 3410.9738543487983
+            "cold_start_sec": 1.5889263153076172,
+            "epoch_time_sec": 0.5572018623352051,
+            "throughput_fps": 2692.022588929576
         }
     },
     "nra_map_tensors": {
         "0": {
-            "cold_start_sec": 0.01403188705444336,
-            "epoch_time_sec": 0.10564303398132324,
-            "throughput_fps": 14198.759193769338
+            "cold_start_sec": 0.020306825637817383,
+            "epoch_time_sec": 0.11751294136047363,
+            "throughput_fps": 12764.55156882437
         },
         "2": {
-            "cold_start_sec": 4.651314735412598,
-            "epoch_time_sec": 0.026978731155395508,
-            "throughput_fps": 55599.353111164135
+            "cold_start_sec": 1.5109362602233887,
+            "epoch_time_sec": 0.028610706329345703,
+            "throughput_fps": 52427.92620122998
         },
         "4": {
-            "cold_start_sec": 2.0056912899017334,
-            "epoch_time_sec": 0.01858973503112793,
-            "throughput_fps": 80689.69232150415
+            "cold_start_sec": 1.6307868957519531,
+            "epoch_time_sec": 0.02905416488647461,
+            "throughput_fps": 51627.710032659896
         }
     },
     "nra_iterable_bytes": {
         "0": {
-            "cold_start_sec": 0.0025398731231689453,
-            "epoch_time_sec": 0.03013014793395996,
-            "throughput_fps": 49784.023738872405
+            "cold_start_sec": 0.013685941696166992,
+            "epoch_time_sec": 0.08026409149169922,
+            "throughput_fps": 18688.307213383552
         },
         "2": {
-            "cold_start_sec": 1.5745081901550293,
-            "epoch_time_sec": 0.5856571197509766,
-            "throughput_fps": 2561.225586462272
+            "cold_start_sec": 1.4897778034210205,
+            "epoch_time_sec": 0.47165417671203613,
+            "throughput_fps": 3180.2962298705784
         },
         "4": {
-            "cold_start_sec": 1.8297748565673828,
-            "epoch_time_sec": 0.6158390045166016,
-            "throughput_fps": 2435.7015210126456
+            "cold_start_sec": 1.5927159786224365,
+            "epoch_time_sec": 0.4720602035522461,
+            "throughput_fps": 3177.5608041358328
         }
     },
     "nra_iterable_tensors": {
         "0": {
-            "cold_start_sec": 0.006024360656738281,
-            "epoch_time_sec": 0.11384224891662598,
-            "throughput_fps": 13176.127617599568
+            "cold_start_sec": 0.016761064529418945,
+            "epoch_time_sec": 0.1559009552001953,
+            "throughput_fps": 9621.493326155842
         },
         "2": {
-            "cold_start_sec": 1.5349500179290771,
-            "epoch_time_sec": 0.031537771224975586,
-            "throughput_fps": 47562.01664663325
+            "cold_start_sec": 1.5059270858764648,
+            "epoch_time_sec": 0.053819894790649414,
+            "throughput_fps": 27870.7345273482
         },
         "4": {
-            "cold_start_sec": 1.6376149654388428,
-            "epoch_time_sec": 0.031109094619750977,
-            "throughput_fps": 48217.4109640484
+            "cold_start_sec": 1.8795762062072754,
+            "epoch_time_sec": 0.038668155670166016,
+            "throughput_fps": 38791.609633383894
         }
     },
     "webdataset_bytes": {
         "0": {
-            "cold_start_sec": 0.005980968475341797,
-            "epoch_time_sec": 0.11984086036682129,
-            "throughput_fps": 12516.599058189711
+            "cold_start_sec": 0.005978107452392578,
+            "epoch_time_sec": 0.11982607841491699,
+            "throughput_fps": 12518.14312745853
         },
         "2": {
-            "cold_start_sec": 1.5747711658477783,
-            "epoch_time_sec": 0.5901570320129395,
-            "throughput_fps": 2541.696393727139
+            "cold_start_sec": 1.5043740272521973,
+            "epoch_time_sec": 0.581265926361084,
+            "throughput_fps": 2580.5744530571296
         },
         "4": {
-            "cold_start_sec": 1.7833518981933594,
-            "epoch_time_sec": 0.7164130210876465,
-            "throughput_fps": 2093.7642893797833
+            "cold_start_sec": 1.5595059394836426,
+            "epoch_time_sec": 0.5552482604980469,
+            "throughput_fps": 2701.494280512521
         }
     },
     "webdataset_tensors": {
         "0": {
-            "cold_start_sec": 0.009616851806640625,
-            "epoch_time_sec": 0.21517276763916016,
-            "throughput_fps": 6971.142382271468
+            "cold_start_sec": 0.009301900863647461,
+            "epoch_time_sec": 0.19742894172668457,
+            "throughput_fps": 7597.6702649632825
         },
         "2": {
-            "cold_start_sec": 1.5895240306854248,
-            "epoch_time_sec": 0.16003680229187012,
-            "throughput_fps": 9372.84411159595
+            "cold_start_sec": 1.5233197212219238,
+            "epoch_time_sec": 0.14772891998291016,
+            "throughput_fps": 10153.732933088022
         },
         "4": {
-            "cold_start_sec": 1.6918821334838867,
-            "epoch_time_sec": 0.17765522003173828,
-            "throughput_fps": 8443.320718254288
+            "cold_start_sec": 1.6862781047821045,
+            "epoch_time_sec": 0.15494394302368164,
+            "throughput_fps": 9680.920536343521
         }
     },
     "arrow_bytes": {
         "0": {
-            "cold_start_sec": 0.002546072006225586,
-            "epoch_time_sec": 0.05262899398803711,
-            "throughput_fps": 28501.39982422919
+            "cold_start_sec": 0.003223896026611328,
+            "epoch_time_sec": 0.05336809158325195,
+            "throughput_fps": 28106.68239204439
         },
         "2": {
-            "cold_start_sec": 1.574063777923584,
-            "epoch_time_sec": 0.6316859722137451,
-            "throughput_fps": 2374.597610175268
+            "cold_start_sec": 1.5076611042022705,
+            "epoch_time_sec": 0.6066982746124268,
+            "throughput_fps": 2472.398658061514
         },
         "4": {
-            "cold_start_sec": 1.5588300228118896,
-            "epoch_time_sec": 0.5571630001068115,
-            "throughput_fps": 2692.2103580324624
+            "cold_start_sec": 1.653087854385376,
+            "epoch_time_sec": 0.5077459812164307,
+            "throughput_fps": 2954.2331313118034
         }
     },
     "arrow_tensors": {
         "0": {
-            "cold_start_sec": 0.006113767623901367,
-            "epoch_time_sec": 0.14398694038391113,
-            "throughput_fps": 10417.611458376454
+            "cold_start_sec": 0.0178680419921875,
+            "epoch_time_sec": 0.14409303665161133,
+            "throughput_fps": 10409.940930224862
         },
         "2": {
-            "cold_start_sec": 1.645860195159912,
-            "epoch_time_sec": 0.054071903228759766,
-            "throughput_fps": 27740.839704754093
+            "cold_start_sec": 1.538140058517456,
+            "epoch_time_sec": 0.04513096809387207,
+            "throughput_fps": 33236.60145911365
         },
         "4": {
-            "cold_start_sec": 2.238389015197754,
-            "epoch_time_sec": 0.04084205627441406,
-            "throughput_fps": 36726.848176341475
+            "cold_start_sec": 2.1169891357421875,
+            "epoch_time_sec": 0.039077043533325195,
+            "throughput_fps": 38385.70844595213
         }
     }
 }
