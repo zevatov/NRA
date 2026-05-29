@@ -7,6 +7,11 @@ __version__ = "1.6.0"
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 from .curriculum import NRACurriculumSorter
 
+def start_mcp_server():
+    """Start the NRA MCP (Model Context Protocol) Server on stdio."""
+    from .mcp_server import main
+    main()
+
 # Lazy JAX / TensorFlow exports to avoid dependency crashes
 def NRAJaxDataset(*args, **kwargs):
     from .tf_jax import NRAJaxDataset as _NRAJaxDataset
