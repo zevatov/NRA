@@ -21,6 +21,7 @@ description = "Neural Ready Archive: A fast, cloud-native file archive optimized
 criterion = { version = "0.5", features = ["html_reports"] }
 flatbuffers = "24.3.25"
 zstd = "0.13"
+zstd-safe = "7.1"
 sha2 = "0.10"
 crc32fast = "1.4"
 rand = "0.8"

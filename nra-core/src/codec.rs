@@ -62,16 +62,33 @@ pub fn calculate_entropy(data: &[u8]) -> f64 {
 }
 
 /// Compress data with the specified codec. Prepends a 1-byte codec tag.
+/// Compress data with the specified codec. Prepends a 1-byte codec tag.
 pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
     let compressed = match codec {
         Codec::None => data.to_vec(),
         Codec::Zstd => {
-            if let Some(dict) = dictionary {
-                let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
-                std::io::Write::write_all(&mut encoder, data)?;
-                encoder.finish()?
+            const SUB_FRAME_SIZE: usize = 256 * 1024; // 256 KB
+            if data.len() > SUB_FRAME_SIZE {
+                let mut out_bytes = Vec::new();
+                for chunk in data.chunks(SUB_FRAME_SIZE) {
+                    let compressed_chunk = if let Some(dict) = dictionary {
+                        let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
+                        std::io::Write::write_all(&mut encoder, chunk)?;
+                        encoder.finish()?
+                    } else {
+                        zstd::encode_all(chunk, zstd_level)?
+                    };
+                    out_bytes.extend_from_slice(&compressed_chunk);
+                }
+                out_bytes
             } else {
-                zstd::encode_all(data, zstd_level)?
+                if let Some(dict) = dictionary {
+                    let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
+                    std::io::Write::write_all(&mut encoder, data)?;
+                    encoder.finish()?
+                } else {
+                    zstd::encode_all(data, zstd_level)?
+                }
             }
         },
         Codec::Lz4 => lz4_flex::compress_prepend_size(data).to_vec(),
@@ -94,14 +111,98 @@ pub fn decompress(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Vec<u8>>
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty block"));
     }
 
-    // Try to detect codec tag
     match Codec::from_tag(data[0]) {
         Ok(Codec::None) => Ok(data[1..].to_vec()),
         Ok(Codec::Zstd) => decompress_zstd_safe(&data[1..], dictionary),
         Ok(Codec::Lz4) => decompress_lz4_safe(&data[1..]),
         _ => {
-            // Fallback for legacy Zstd blocks (pre-codec era)
             decompress_zstd_safe(data, dictionary)
+        }
+    }
+}
+
+/// Decompress a specific slice from a compressed block, avoiding full decompression if possible.
+pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    if data.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty block"));
+    }
+
+    match Codec::from_tag(data[0]) {
+        Ok(Codec::None) => {
+            let start = 1 + offset;
+            let end = start + size;
+            if end > data.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds"));
+            }
+            Ok(data[start..end].to_vec())
+        }
+        Ok(Codec::Zstd) => {
+            const SUB_FRAME_SIZE: usize = 256 * 1024;
+            let payload = &data[1..];
+            
+            // Scan Zstd frame boundaries
+            let mut frame_offsets = Vec::new();
+            let mut curr = 0;
+            while curr < payload.len() {
+                frame_offsets.push(curr);
+                // Safe query to find the current frame's compressed size
+                if let Ok(frame_size) = zstd_safe::find_frame_compressed_size(&payload[curr..]) {
+                    if frame_size == 0 || curr + frame_size > payload.len() {
+                        break;
+                    }
+                    curr += frame_size;
+                } else {
+                    break;
+                }
+            }
+
+            if frame_offsets.len() > 1 {
+                let start_frame = offset / SUB_FRAME_SIZE;
+                let end_frame = (offset + size - 1) / SUB_FRAME_SIZE;
+                
+                if start_frame < frame_offsets.len() && end_frame < frame_offsets.len() {
+                    let mut decompressed_payload = Vec::new();
+                    for f in start_frame..=end_frame {
+                        let f_start = frame_offsets[f];
+                        let f_end = if f + 1 < frame_offsets.len() { frame_offsets[f + 1] } else { payload.len() };
+                        let frame_compressed = &payload[f_start..f_end];
+                        let frame_decompressed = decompress_zstd_safe(frame_compressed, dictionary)?;
+                        decompressed_payload.extend_from_slice(&frame_decompressed);
+                    }
+                    
+                    let slice_start = offset - (start_frame * SUB_FRAME_SIZE);
+                    let slice_end = slice_start + size;
+                    if slice_end <= decompressed_payload.len() {
+                        return Ok(decompressed_payload[slice_start..slice_end].to_vec());
+                    }
+                }
+            }
+            
+            let full = decompress_zstd_safe(payload, dictionary)?;
+            let end = offset + size;
+            if end <= full.len() {
+                Ok(full[offset..end].to_vec())
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in fallback"))
+            }
+        }
+        Ok(Codec::Lz4) => {
+            let full = decompress_lz4_safe(&data[1..])?;
+            let end = offset + size;
+            if end <= full.len() {
+                Ok(full[offset..end].to_vec())
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in LZ4 fallback"))
+            }
+        }
+        _ => {
+            let full = decompress_zstd_safe(data, dictionary)?;
+            let end = offset + size;
+            if end <= full.len() {
+                Ok(full[offset..end].to_vec())
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in legacy fallback"))
+            }
         }
     }
 }

@@ -45,6 +45,83 @@ impl VectorIndex {
         });
     }
 
+    pub fn get_vector(&self, file_id: &str) -> Option<&Vec<f32>> {
+        self.entries.iter().find(|e| e.file_id == file_id).map(|e| &e.vector)
+    }
+
+    pub fn entries(&self) -> &Vec<EmbeddingEntry> {
+        &self.entries
+    }
+
+    /// Poincaré non-Euclidean nearest neighbor search.
+    pub fn search_poincare(&self, query: &[f32], top_k: usize) -> Vec<SearchResult> {
+        assert_eq!(
+            query.len(),
+            self.dimension,
+            "Query dimension mismatch: expected {}, got {}",
+            self.dimension,
+            query.len()
+        );
+
+        let q_norm_sq = dot(query, query);
+        let q_denom = 1.0 - q_norm_sq;
+        if q_denom <= 0.0 {
+            // Scale query to disk boundary (norm < 1.0)
+            let mut q_scaled = query.to_vec();
+            let q_norm = q_norm_sq.sqrt();
+            for val in &mut q_scaled {
+                *val = *val / q_norm * 0.999;
+            }
+            return self.search_poincare(&q_scaled, top_k);
+        }
+
+        let mut heap: BinaryHeap<MaxPoincareScoreEntry> = BinaryHeap::new();
+
+        for entry in &self.entries {
+            let v_norm_sq = dot(&entry.vector, &entry.vector);
+            let v_denom = 1.0 - v_norm_sq;
+            if v_denom <= 0.0 {
+                continue;
+            }
+
+            let mut diff = vec![0.0; self.dimension];
+            for i in 0..self.dimension {
+                diff[i] = query[i] - entry.vector[i];
+            }
+            let diff_norm_sq = dot(&diff, &diff);
+
+            // delta = 1 + 2 * diff_norm_sq / (q_denom * v_denom)
+            let delta = 1.0 + 2.0 * diff_norm_sq / (q_denom * v_denom);
+
+            if heap.len() < top_k {
+                heap.push(MaxPoincareScoreEntry {
+                    delta,
+                    file_id: entry.file_id.clone(),
+                });
+            } else if let Some(max) = heap.peek() {
+                if delta < max.delta {
+                    heap.pop();
+                    heap.push(MaxPoincareScoreEntry {
+                        delta,
+                        file_id: entry.file_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut results: Vec<SearchResult> = heap
+            .into_iter()
+            .map(|e| SearchResult {
+                file_id: e.file_id,
+                score: e.delta, // Score here is Poincaré delta
+            })
+            .collect();
+
+        // Sort by ascending score (delta, smaller is closer)
+        results.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal));
+        results
+    }
+
     /// Search for the `top_k` nearest neighbors to `query` using cosine similarity.
     pub fn search(&self, query: &[f32], top_k: usize) -> Vec<SearchResult> {
         assert_eq!(
@@ -133,6 +210,31 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+// Max-heap entry (we want to evict the highest score for Poincaré search)
+struct MaxPoincareScoreEntry {
+    delta: f32,
+    file_id: String,
+}
+
+impl PartialEq for MaxPoincareScoreEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.delta == other.delta
+    }
+}
+impl Eq for MaxPoincareScoreEntry {}
+
+impl PartialOrd for MaxPoincareScoreEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxPoincareScoreEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Standard ordering so BinaryHeap acts as a max-heap
+        self.delta.partial_cmp(&other.delta).unwrap_or(Ordering::Equal)
+    }
+}
+
 // Min-heap entry (we want to evict the lowest score)
 struct MinScoreEntry {
     score: f32,
@@ -182,6 +284,19 @@ mod tests {
         assert_eq!(results[0].file_id, "cat.png");
         assert_eq!(results[1].file_id, "dog.png");
         assert!((results[0].score - 1.0).abs() < 0.001); // exact match
+    }
+
+    #[test]
+    fn poincare_search() {
+        let mut idx = VectorIndex::new(2);
+        idx.insert("a", vec![0.1, 0.0]);
+        idx.insert("b", vec![0.8, 0.0]);
+        idx.insert("c", vec![0.0, 0.5]);
+
+        // Search near "b"
+        let results = idx.search_poincare(&[0.75, 0.0], 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].file_id, "b");
     }
 
     #[test]

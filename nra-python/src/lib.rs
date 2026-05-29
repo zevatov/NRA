@@ -147,6 +147,11 @@ impl BetaArchive {
         Ok(py_bytes.into())
     }
 
+    pub fn load_semantic_embeddings(&self, index_bytes: &[u8], dimension: usize) -> PyResult<()> {
+        self.inner.load_semantic_embeddings(index_bytes, dimension)
+            .map_err(|e| PyIOError::new_err(format!("Failed to load semantic embeddings: {}", e)))
+    }
+
     pub fn len(&self) -> PyResult<usize> {
         Ok(self.inner.manifest().summary.total_files as usize)
     }

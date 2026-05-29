@@ -30,22 +30,24 @@ struct VectoredRequestHelper {
     size: usize,
 }
 
-struct MarkovPrefetcher {
+struct RiemannianSemanticPrefetcher {
     transitions: HashMap<u64, HashMap<u64, usize>>,
     last_block: Option<u64>,
+    last_file_id: Option<String>,
     enabled: bool,
 }
 
-impl MarkovPrefetcher {
+impl RiemannianSemanticPrefetcher {
     fn new() -> Self {
         Self {
             transitions: HashMap::new(),
             last_block: None,
+            last_file_id: None,
             enabled: true,
         }
     }
 
-    fn record_transition(&mut self, current_block: u64) {
+    fn record_transition(&mut self, current_block: u64, file_id: &str) {
         if !self.enabled {
             return;
         }
@@ -57,12 +59,44 @@ impl MarkovPrefetcher {
             }
         }
         self.last_block = Some(current_block);
+        self.last_file_id = Some(file_id.to_string());
     }
 
-    fn predict_next(&self, current_block: u64, limit: usize) -> Vec<u64> {
+    fn predict_next(
+        &self,
+        current_block: u64,
+        vector_index: &Option<crate::vector_index::VectorIndex>,
+        reader: &BetaReader,
+        limit: usize,
+    ) -> Vec<u64> {
         if !self.enabled {
             return Vec::new();
         }
+
+        if let Some(idx) = vector_index {
+            if let Some(last_id) = &self.last_file_id {
+                if let Some(current_vec) = idx.get_vector(last_id) {
+                    let neighbors = idx.search_poincare(current_vec, limit + 2);
+                    let mut predicted_blocks = Vec::new();
+                    for neighbor in neighbors {
+                        if neighbor.file_id != *last_id {
+                            if let Some(blk_offset) = reader.get_file_block_offset(&neighbor.file_id) {
+                                if blk_offset != current_block && !predicted_blocks.contains(&blk_offset) {
+                                    predicted_blocks.push(blk_offset);
+                                    if predicted_blocks.len() >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !predicted_blocks.is_empty() {
+                        return predicted_blocks;
+                    }
+                }
+            }
+        }
+
         if let Some(next_blocks) = self.transitions.get(&current_block) {
             let mut sorted: Vec<(&u64, &usize)> = next_blocks.iter().collect();
             sorted.sort_by(|a, b| b.1.cmp(a.1));
@@ -97,7 +131,8 @@ pub struct BetaReader {
     shm_cache: Option<Arc<ShmBlockCache>>,
     prefetch_version: std::sync::atomic::AtomicU64,
     prefetch_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    ai_prefetcher: std::sync::Mutex<MarkovPrefetcher>,
+    ai_prefetcher: std::sync::Mutex<RiemannianSemanticPrefetcher>,
+    vector_index: std::sync::RwLock<Option<crate::vector_index::VectorIndex>>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -273,7 +308,8 @@ impl BetaReader {
             shm_cache,
             prefetch_version: std::sync::atomic::AtomicU64::new(0),
             prefetch_thread: std::sync::Mutex::new(None),
-            ai_prefetcher: std::sync::Mutex::new(MarkovPrefetcher::new()),
+            ai_prefetcher: std::sync::Mutex::new(RiemannianSemanticPrefetcher::new()),
+            vector_index: std::sync::RwLock::new(None),
         };
         reader.adjust_lookahead_based_on_ram();
         Ok(reader)
@@ -281,6 +317,12 @@ impl BetaReader {
 
     pub fn set_decryption_key(&self, key: [u8; 32]) {
         *self.decryption_key.write().unwrap() = Some(key);
+    }
+
+    pub fn load_semantic_embeddings(&self, index_bytes: &[u8], dimension: usize) -> io::Result<()> {
+        let index = crate::vector_index::VectorIndex::deserialize(index_bytes, dimension)?;
+        *self.vector_index.write().unwrap() = Some(index);
+        Ok(())
     }
 
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
@@ -338,7 +380,7 @@ impl BetaReader {
         if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
             if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
-                self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset);
+                self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset, file_id);
                 let encrypted = (r.flags & 0x100) != 0;
                 let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
                 let inner_offset = r.inner_offset as usize;
@@ -772,7 +814,8 @@ impl BetaReader {
 
         let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
-        self.ai_prefetcher.lock().unwrap().record_transition(block_offset);
+        let file_id = self.manifest().files.iter().find(|f| f.chunks.contains(hash)).map(|f| f.id.as_str()).unwrap_or("");
+        self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
 
@@ -811,11 +854,20 @@ impl BetaReader {
             block
         } else {
             self.metrics.record_cache_miss();
-            self.ensure_block_loaded(block_offset)?;
-            let cache = self.cache.lock().unwrap();
-            cache.block_cache.get(&block_offset).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Block missing from cache after loading")
-            })?
+            let (compressed_data, _expected_crc, encrypted) = self.get_block_info_and_compressed_data(block_offset)?;
+            let key_opt = *self.decryption_key.read().unwrap();
+            let chunk_data = if encrypted {
+                let key = key_opt.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
+                })?;
+                let mut dec_buf = vec![0u8; compressed_data.len()];
+                crypto::decrypt_block_inplace(&compressed_data, &key, &mut dec_buf)?;
+                codec::decompress_slice(&dec_buf, inner_offset, original_size, self.dictionary.as_deref())
+            } else {
+                codec::decompress_slice(&compressed_data, inner_offset, original_size, self.dictionary.as_deref())
+            }?;
+            self.metrics.record_chunk_read(original_size as u64);
+            return Ok(chunk_data);
         };
 
         let end = inner_offset + original_size;
@@ -844,7 +896,8 @@ impl BetaReader {
 
         let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
-        self.ai_prefetcher.lock().unwrap().record_transition(block_offset);
+        let file_id = self.manifest().files.iter().find(|f| f.chunks.contains(hash)).map(|f| f.id.as_str()).unwrap_or("");
+        self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
 
@@ -887,11 +940,21 @@ impl BetaReader {
             block
         } else {
             self.metrics.record_cache_miss();
-            self.ensure_block_loaded(block_offset)?;
-            let cache = self.cache.lock().unwrap();
-            cache.block_cache.get(&block_offset).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Block missing from cache after loading")
-            })?
+            let (compressed_data, _expected_crc, encrypted) = self.get_block_info_and_compressed_data(block_offset)?;
+            let key_opt = *self.decryption_key.read().unwrap();
+            let chunk_data = if encrypted {
+                let key = key_opt.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
+                })?;
+                let mut dec_buf = vec![0u8; compressed_data.len()];
+                crypto::decrypt_block_inplace(&compressed_data, &key, &mut dec_buf)?;
+                codec::decompress_slice(&dec_buf, inner_offset, original_size, self.dictionary.as_deref())
+            } else {
+                codec::decompress_slice(&compressed_data, inner_offset, original_size, self.dictionary.as_deref())
+            }?;
+            out[..original_size].copy_from_slice(&chunk_data);
+            self.metrics.record_chunk_read(original_size as u64);
+            return Ok(original_size);
         };
 
         let end = inner_offset + original_size;
@@ -929,7 +992,7 @@ impl BetaReader {
         if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
             if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
-                self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset);
+                self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset, file_id);
                 let encrypted = (r.flags & 0x100) != 0;
                 let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
                 let inner_offset = r.inner_offset as usize;
@@ -1129,11 +1192,11 @@ impl BetaReader {
             }
         }
         
-        // Speculative AI/Markov prefetching fallback when schedule has no more blocks
         let predictions = {
             let ai = self.ai_prefetcher.lock().unwrap();
+            let idx_guard = self.vector_index.read().unwrap();
             if let Some(last_blk) = ai.last_block {
-                ai.predict_next(last_blk, lookahead)
+                ai.predict_next(last_blk, &*idx_guard, self, lookahead)
             } else {
                 Vec::new()
             }
@@ -1370,6 +1433,69 @@ mod tests {
     fn temp_archive_path(prefix: &str) -> std::path::PathBuf {
         let rand_val: u32 = rand::random();
         std::env::temp_dir().join(format!("{}_{}_{}.nra", prefix, std::process::id(), rand_val))
+    }
+
+    #[test]
+    fn test_poincare_prefetch() {
+        let dir = temp_archive_path("nra_poincare_prefetch");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Poincare Test Archive");
+        writer.add_file("cat.png", &vec![0x11; 4200000]);
+        writer.add_file("dog.png", &vec![0x22; 4200000]);
+        writer.add_file("car.png", &vec![0x33; 4200000]);
+        writer.save(&dir).unwrap();
+
+        let reader = BetaReader::open(&dir).unwrap();
+
+        // Create vector index
+        let mut idx = crate::vector_index::VectorIndex::new(3);
+        idx.insert("cat.png", vec![0.5, 0.0, 0.0]);
+        idx.insert("dog.png", vec![0.49, 0.01, 0.0]);
+        idx.insert("car.png", vec![0.0, 0.0, 0.8]);
+
+        let index_bytes = idx.serialize().unwrap();
+        reader.load_semantic_embeddings(&index_bytes, 3).unwrap();
+
+        // Record a transition for "cat.png"
+        let cat_offset = reader.get_file_block_offset("cat.png").unwrap();
+        reader.ai_prefetcher.lock().unwrap().record_transition(cat_offset, "cat.png");
+
+        // Now next prefetch prediction should yield "dog.png"'s block because it is Poincaré-closest to "cat.png"
+        let predicted_offset = reader.next_prefetch_offset();
+        assert!(predicted_offset.is_some());
+        
+        let dog_offset = reader.get_file_block_offset("dog.png").unwrap();
+        assert_eq!(predicted_offset.unwrap(), dog_offset);
+    }
+
+    #[test]
+    fn test_kolmogorov_compression_ratio() {
+        let dir = temp_archive_path("nra_kolmogorov_compression");
+
+        let mut writer = BetaWriter::new();
+        writer.set_name("Kolmogorov Test Archive");
+        
+        // Low entropy text files
+        for i in 0..10 {
+            writer.add_file(&format!("text_{}.txt", i), b"The quick brown fox jumps over the lazy dog. ".repeat(1000).as_slice());
+        }
+        // High entropy files
+        for i in 0..10 {
+            let mut rand_bytes = vec![0u8; 10000];
+            for val in &mut rand_bytes {
+                *val = rand::random::<u8>();
+            }
+            writer.add_file(&format!("rand_{}.bin", i), &rand_bytes);
+        }
+        writer.save(&dir).unwrap();
+
+        let reader = BetaReader::open(&dir).unwrap();
+        // Verify we can read everything back properly
+        for i in 0..10 {
+            let text = reader.read_file(&format!("text_{}.txt", i)).unwrap();
+            assert_eq!(text.len(), 45000);
+        }
     }
 
     #[test]

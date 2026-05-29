@@ -38,7 +38,8 @@ class NRAMapDataset(Dataset):
         archive_path: str, 
         transform: Optional[Callable[[bytes], Any]] = None,
         return_tensors: bool = False,
-        holographic_ratio: Optional[float] = None
+        holographic_ratio: Optional[float] = None,
+        adaptive_relativistic_balance: bool = True
     ):
         """
         Initialize the local NRA dataset.
@@ -57,6 +58,9 @@ class NRAMapDataset(Dataset):
         self.transform = transform
         self.return_tensors = return_tensors
         self.holographic_ratio = holographic_ratio
+        self.adaptive_relativistic_balance = adaptive_relativistic_balance
+        self._ema_latency = None
+        self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
         
         # Read the file list in the main process to establish dataset size
         temp_archive = nra.BetaArchive(self.archive_path)
@@ -72,6 +76,27 @@ class NRAMapDataset(Dataset):
     def __len__(self) -> int:
         return len(self.file_ids)
 
+    def _update_latency_and_get_ratio(self, dt: float) -> float:
+        if not getattr(self, "adaptive_relativistic_balance", True):
+            return self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            
+        ema = self._ema_latency
+        if ema is None:
+            ema = dt
+        else:
+            ema = 0.9 * ema + 0.1 * dt
+        self._ema_latency = ema
+
+        active_ratio = self._active_ratio
+        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
+            active_ratio = max(0.25, active_ratio - 0.1)
+        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = min(max_ratio, active_ratio + 0.05)
+            
+        self._active_ratio = active_ratio
+        return active_ratio
+
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
         """
         Retrieve a sample by index.
@@ -82,15 +107,21 @@ class NRAMapDataset(Dataset):
         Returns:
             Tuple of (file_id, data), where data is raw bytes, transformed object, or torch.Tensor.
         """
+        import time
         archive = self._get_archive()
         file_id = self.file_ids[idx]
+        
+        ratio = self._active_ratio
+        t0 = time.perf_counter()
         try:
-            if self.holographic_ratio is not None:
-                raw_bytes = archive.read_file_holographic(file_id, self.holographic_ratio)
+            if ratio < 1.0:
+                raw_bytes = archive.read_file_holographic(file_id, ratio)
             else:
                 raw_bytes = archive.read_file(file_id)
         except Exception as e:
             raise KeyError(f"Failed to read file_id '{file_id}' at index {idx} from archive: {e}")
+        dt = time.perf_counter() - t0
+        self._update_latency_and_get_ratio(dt)
 
         if self.transform is not None:
             data = self.transform(raw_bytes)
@@ -146,7 +177,8 @@ class NRACloudDataset(Dataset):
         transform: Optional[Callable[[bytes], Any]] = None,
         prefetch_lookahead: int = 16,
         return_tensors: bool = False,
-        holographic_ratio: Optional[float] = None
+        holographic_ratio: Optional[float] = None,
+        adaptive_relativistic_balance: bool = True
     ):
         """
         Initialize the Cloud NRA dataset.
@@ -167,6 +199,9 @@ class NRACloudDataset(Dataset):
         self.transform = transform
         self.return_tensors = return_tensors
         self.holographic_ratio = holographic_ratio
+        self.adaptive_relativistic_balance = adaptive_relativistic_balance
+        self._ema_latency = None
+        self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
         
         env_prefetch = os.environ.get("NRA_PREFETCH_DEPTH")
         if env_prefetch is not None:
@@ -190,12 +225,34 @@ class NRACloudDataset(Dataset):
     def __len__(self) -> int:
         return len(self.file_ids)
 
+    def _update_latency_and_get_ratio(self, dt: float) -> float:
+        if not getattr(self, "adaptive_relativistic_balance", True):
+            return self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            
+        ema = self._ema_latency
+        if ema is None:
+            ema = dt
+        else:
+            ema = 0.9 * ema + 0.1 * dt
+        self._ema_latency = ema
+
+        active_ratio = self._active_ratio
+        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
+            active_ratio = max(0.25, active_ratio - 0.1)
+        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = min(max_ratio, active_ratio + 0.05)
+            
+        self._active_ratio = active_ratio
+        return active_ratio
+
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
         """
         Retrieve a sample from the cloud archive.
         
         Triggers best-effort background prefetching for upcoming files.
         """
+        import time
         archive = self._get_archive()
         file_id = self.file_ids[idx]
 
@@ -212,13 +269,17 @@ class NRACloudDataset(Dataset):
                 archive.prefetch_blocks(offsets)
 
         # 2. Fetch target file (may hit cache or perform HTTP Range request)
+        ratio = self._active_ratio
+        t0 = time.perf_counter()
         try:
-            if self.holographic_ratio is not None:
-                raw_bytes = archive.read_file_holographic(file_id, self.holographic_ratio)
+            if ratio < 1.0:
+                raw_bytes = archive.read_file_holographic(file_id, ratio)
             else:
                 raw_bytes = archive.read_file(file_id)
         except Exception as e:
             raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx}: {e}")
+        dt = time.perf_counter() - t0
+        self._update_latency_and_get_ratio(dt)
 
         if self.transform is not None:
             data = self.transform(raw_bytes)
@@ -287,6 +348,8 @@ class NRAIterableDataset(IterableDataset):
         transform: Optional[Callable[[bytes], Any]] = None,
         prefetch_lookahead: int = 16,
         return_tensors: bool = False,
+        holographic_ratio: Optional[float] = None,
+        adaptive_relativistic_balance: bool = True
     ):
         """
         Initialize the Iterable NRA dataset.
@@ -304,6 +367,10 @@ class NRAIterableDataset(IterableDataset):
         self.source = source
         self.epoch = epoch
         self.seed = seed
+        self.holographic_ratio = holographic_ratio
+        self.adaptive_relativistic_balance = adaptive_relativistic_balance
+        self._ema_latency = None
+        self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
         
         if shuffle_mode not in ("global", "block_window", None):
             raise ValueError(f"Invalid shuffle_mode: {shuffle_mode}. Choose from 'global', 'block_window', or None.")
@@ -349,6 +416,27 @@ class NRAIterableDataset(IterableDataset):
                 self._archive = nra.BetaArchive(self.source)
         return self._archive
 
+    def _update_latency_and_get_ratio(self, dt: float) -> float:
+        if not getattr(self, "adaptive_relativistic_balance", True):
+            return self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            
+        ema = self._ema_latency
+        if ema is None:
+            ema = dt
+        else:
+            ema = 0.9 * ema + 0.1 * dt
+        self._ema_latency = ema
+
+        active_ratio = self._active_ratio
+        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
+            active_ratio = max(0.25, active_ratio - 0.1)
+        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = min(max_ratio, active_ratio + 0.05)
+            
+        self._active_ratio = active_ratio
+        return active_ratio
+
     def __iter__(self):
         # 1. Determine Distributed rank/world_size
         rank = 0
@@ -393,12 +481,21 @@ class NRAIterableDataset(IterableDataset):
         
         try:
             for idx in indices:
+                import time
                 file_id = self.file_ids[idx]
+                
+                ratio = self._active_ratio
+                t0 = time.perf_counter()
                 try:
-                    raw_bytes = archive.read_file(file_id)
+                    if ratio < 1.0:
+                        raw_bytes = archive.read_file_holographic(file_id, ratio)
+                    else:
+                        raw_bytes = archive.read_file(file_id)
                 except Exception as e:
                     logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
                     continue
+                dt = time.perf_counter() - t0
+                self._update_latency_and_get_ratio(dt)
 
                 if self.transform is not None:
                     data = self.transform(raw_bytes)
