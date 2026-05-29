@@ -128,5 +128,45 @@ class TestTier5UniverseFeatures(unittest.TestCase):
         # Block average should significantly reduce transitions or keep them minimal
         self.assertLessEqual(block_transitions, strict_transitions)
 
+    def test_gravitational_lensing_layout(self):
+        """Validates that GravitationalLensingSorter successfully clusters semantically similar files using Hilbert Curve layout."""
+        from nra_datasets import GravitationalLensingSorter
+        
+        file_ids = [f"file_{i}.bin" for i in range(20)]
+        embeddings_dict = {}
+        
+        # 10 'cats' clustered around [5.0, 5.0, ...]
+        for i in range(10):
+            embeddings_dict[file_ids[i]] = [5.0 + random.uniform(-0.1, 0.1) for _ in range(8)]
+            
+        # 10 'dogs' clustered around [-5.0, -5.0, ...]
+        for i in range(10, 20):
+            embeddings_dict[file_ids[i]] = [-5.0 + random.uniform(-0.1, 0.1) for _ in range(8)]
+            
+        # Shuffle the initial IDs to ensure sorting has to work
+        shuffled_ids = list(file_ids)
+        random.shuffle(shuffled_ids)
+        
+        # Sort by lensing
+        sorted_ids = GravitationalLensingSorter.sort_by_lensing(shuffled_ids, embeddings_dict, order=8)
+        
+        # Check that cats and dogs are neatly partitioned (contiguous segments of size 10)
+        cats_group = sorted_ids[:10]
+        dogs_group = sorted_ids[10:]
+        
+        # Verify that they are perfectly separated (no intersection)
+        all_cats = set(file_ids[:10])
+        all_dogs = set(file_ids[10:20])
+        
+        is_cats_first = cats_group[0] in all_cats
+        if is_cats_first:
+            self.assertEqual(set(cats_group), all_cats)
+            self.assertEqual(set(dogs_group), all_dogs)
+        else:
+            self.assertEqual(set(cats_group), all_dogs)
+            self.assertEqual(set(dogs_group), all_cats)
+            
+        print("✅ Gravitational Lensing Hilbert Layout successfully separated semantic clusters.")
+
 if __name__ == "__main__":
     unittest.main()

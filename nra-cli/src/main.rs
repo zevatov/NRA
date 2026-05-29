@@ -132,6 +132,10 @@ enum Commands {
         /// Store files without compression (raw mode) for maximum read speed on NVMe
         #[arg(long)]
         raw_mode: bool,
+
+        /// Optional path to embeddings JSON file for Gravitational Lensing Layout sorting
+        #[arg(long)]
+        lensing_sort: Option<PathBuf>,
     },
     /// Stream a specific file from a remote BETA archive over HTTP
     StreamBeta {
@@ -282,7 +286,7 @@ fn info_archive(input: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: &str, zstd_level: i32, use_dictionary: bool, raw_mode: bool) -> Result<()> {
+fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: &str, zstd_level: i32, use_dictionary: bool, raw_mode: bool, lensing_sort: Option<PathBuf>) -> Result<()> {
     if !input.is_dir() {
         anyhow::bail!("Input must be a directory");
     }
@@ -326,6 +330,31 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
 
     if paths.is_empty() {
         anyhow::bail!("❌ Cannot pack archive: input directory contains 0 files. Aborting to prevent empty archives.");
+    }
+
+    if let Some(embeddings_path) = lensing_sort {
+        println!("🔮 Applying Gravitational Lensing Layout (Hilbert Curve sorting) using: {:?}", embeddings_path);
+        let content = fs::read_to_string(embeddings_path)?;
+        let embeddings_dict: std::collections::HashMap<String, Vec<f32>> = serde_json::from_str(&content)
+            .context("Failed to parse embeddings JSON. Expected a dictionary mapping file IDs to float vectors.")?;
+        
+        let file_ids: Vec<String> = paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let sorted_file_ids = nra_core::lensing::sort_by_lensing(&file_ids, &embeddings_dict, 16);
+        
+        let mut path_map = std::collections::HashMap::new();
+        for p in &paths {
+            let fid = p.file_name().unwrap().to_string_lossy().to_string();
+            path_map.insert(fid, p.clone());
+        }
+        
+        let mut sorted_paths = Vec::new();
+        for fid in sorted_file_ids {
+            if let Some(p) = path_map.get(&fid) {
+                sorted_paths.push(p.clone());
+            }
+        }
+        paths = sorted_paths;
+        println!("🔮 Gravitational Lensing sorting completed. Semantic layout preserved.");
     }
 
     use rayon::prelude::*;
@@ -421,8 +450,8 @@ fn main() -> Result<()> {
         },
         Commands::Mount { input, mountpoint } => mount_archive(&input, &mountpoint)?,
         Commands::Append { input, archive, encrypt } => append_archive(&input, &archive, encrypt)?,
-        Commands::PackBeta { input, output, name, encrypt, codec, zstd_level, dictionary, raw_mode } => {
-            pack_beta(&input, &output, &name, encrypt, &codec, zstd_level, dictionary, raw_mode)?
+        Commands::PackBeta { input, output, name, encrypt, codec, zstd_level, dictionary, raw_mode, lensing_sort } => {
+            pack_beta(&input, &output, &name, encrypt, &codec, zstd_level, dictionary, raw_mode, lensing_sort)?
         },
         Commands::StreamBeta { url, file_id, output } => stream_beta(&url, &file_id, output)?,
         Commands::UnpackBeta { input, output } => unpack_beta(&input, &output)?,

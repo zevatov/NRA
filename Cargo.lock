@@ -1471,6 +1471,7 @@ dependencies = [
  "nra-registry",
  "rayon",
  "reqwest",
+ "serde_json",
  "tar",
  "tokio",
  "zip",

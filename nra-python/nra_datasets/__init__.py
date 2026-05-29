@@ -6,6 +6,7 @@ __version__ = "1.6.0"
 
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 from .curriculum import NRACurriculumSorter
+from .lensing import GravitationalLensingSorter, sort_manifest_lensing_json
 
 def start_mcp_server():
     """Start the NRA MCP (Model Context Protocol) Server on stdio."""

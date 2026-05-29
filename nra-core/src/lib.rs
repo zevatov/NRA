@@ -27,6 +27,7 @@ pub mod varint_manifest; // Compact Landmarked Varint manifest indexes
 // Stage 4: Revenue-Critical Features
 pub mod sampler;        // Elastic Determinism + Mid-Epoch Resumption
 pub mod vector_index;   // Embedded ANN for RAG pipelines
+pub mod lensing;        // Gravitational Lensing Hilbert layout
 
 pub use format::{FORMAT_VERSION, HEADER_SIZE, MAGIC_BYTES, NraHeader};
 pub use manifest::{Compression, EmbeddingSpace, FileRecord, FileVector, Manifest};
@@ -42,3 +43,4 @@ pub use varint_manifest::VarintManifest;
 pub use codec::Codec;
 pub use crypto::{encrypt_block, decrypt_block, key_from_env};
 pub use metrics::{Metrics, MetricsSnapshot};
+pub use lensing::sort_by_lensing;
