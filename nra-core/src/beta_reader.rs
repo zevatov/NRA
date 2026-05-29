@@ -25,6 +25,11 @@ struct PrefetchInner {
     prefetching_offsets: HashSet<u64>,
 }
 
+struct VectoredRequestHelper {
+    offset: u64,
+    size: usize,
+}
+
 struct MarkovPrefetcher {
     transitions: HashMap<u64, HashMap<u64, usize>>,
     last_block: Option<u64>,
@@ -70,6 +75,7 @@ impl MarkovPrefetcher {
 
 pub struct BetaReader {
     mmap: Mmap,
+    file: File,
     #[allow(dead_code)]
     header: NraHeader,
     manifest_lazy: std::sync::OnceLock<BetaManifest>,
@@ -111,7 +117,9 @@ impl BetaReader {
         file.seek(SeekFrom::Start(header.manifest_offset))?;
         file.read_exact(&mut manifest_buf)?;
 
-        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3) || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
+        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3)
+            || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4)
+            || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
         let mmap = unsafe { Mmap::map(&file)? };
 
         #[cfg(target_family = "unix")]
@@ -130,8 +138,9 @@ impl BetaReader {
         let mut uuid_bytes = [0u8; 16];
 
         let (manifest_lazy, flat_manifest_bytes, chunk_index, file_index, file_id_cache, dictionary) = if is_flat {
+            let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
             let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-            let header_offset = if is_v4 { 64 } else { 48 };
+            let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
             let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
             let string_table_start = header_offset + records_size;
             let mut file_id_cache = Vec::new();
@@ -241,6 +250,7 @@ impl BetaReader {
 
         let reader = Self {
             mmap,
+            file: file.try_clone()?,
             header,
             manifest_lazy,
             flat_manifest_bytes,
@@ -373,6 +383,178 @@ impl BetaReader {
 
         self.metrics.record_file_read();
         Ok(result)
+    }
+
+    /// Retrieve the flat file record for a file ID, if present in a flat manifest.
+    pub fn lookup_file_record(&self, file_id: &str) -> Option<crate::manifest::FlatFileRecord> {
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id)
+        } else {
+            None
+        }
+    }
+
+    /// Helper to look up the compressed size of a block from its offset in the archive.
+    pub fn get_block_compressed_size(&self, block_offset: u64) -> Option<usize> {
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
+            let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
+            let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+            let record_size = if is_v4 || is_v5 { 64 } else { 72 };
+            let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+            let num_records = records_size / record_size;
+            
+            for i in 0..num_records {
+                let rec_offset = header_offset + i * record_size;
+                let b_offset = u64::from_le_bytes(manifest_buf[rec_offset + 32..rec_offset + 40].try_into().unwrap());
+                if b_offset == block_offset {
+                    let comp_size = u32::from_le_bytes(manifest_buf[rec_offset + 48..rec_offset + 52].try_into().unwrap()) as usize;
+                    return Some(comp_size);
+                }
+            }
+        } else {
+            if let Some(manifest) = self.manifest_lazy.get() {
+                for c in &manifest.chunk_table {
+                    if c.offset == block_offset {
+                        return Some(c.compressed_size as usize);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Advise the OS page cache that the given block offset is no longer needed.
+    /// This immediately reclaims physical memory for the compressed data of the block.
+    pub fn release_block_memory(&self, block_offset: u64) {
+        if let Some(comp_size) = self.get_block_compressed_size(block_offset) {
+            self.advise_dontneed(block_offset, comp_size);
+        }
+    }
+
+    /// Advise the OS page cache to reclaim all physical memory mapped for this archive.
+    /// Excellent for calling at the end of an epoch or when shutting down the loader.
+    pub fn release_all_memory(&self) {
+        #[cfg(target_family = "unix")]
+        {
+            unsafe {
+                let ptr = self.mmap.as_ptr() as *mut libc::c_void;
+                let len = self.mmap.len();
+                libc::madvise(ptr, len, libc::MADV_DONTNEED);
+            }
+        }
+    }
+
+    /// Read multiple files concurrently in a parallel, lock-free batch operation.
+    /// Bypasses serial bottlenecks and runs block retrievals/decodes in parallel using Rayon.
+    pub fn read_files_batched(&self, file_ids: &[&str]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        let mut results = vec![None; file_ids.len()];
+        let mut block_requests = Vec::new();
+        let mut request_map = Vec::new(); // map request_idx to metadata tuple
+
+        for (idx, &file_id) in file_ids.iter().enumerate() {
+            if let Some(r) = self.lookup_file_record(file_id) {
+                // If it is in block cache already, we can read it instantly!
+                let cache_hit = {
+                    let cache = self.cache.lock().unwrap();
+                    cache.block_cache.get(&r.block_offset).cloned()
+                };
+
+                if let Some(block) = cache_hit {
+                    let start = r.inner_offset as usize;
+                    let end = start + r.original_size as usize;
+                    if end <= block.len() {
+                        results[idx] = Some(block[start..end].to_vec());
+                    }
+                } else {
+                    // Cache miss: schedule block read!
+                    if let Some((offset, size)) = self.flat_manifest_bytes {
+                        let manifest_buf = &self.mmap[offset..offset + size];
+                        let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
+                        let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
+                        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+                        let record_size = if is_v4 || is_v5 { 64 } else { 72 };
+                        let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
+                        let num_records = records_size / record_size;
+                        
+                        for i in 0..num_records {
+                            let rec_offset = header_offset + i * record_size;
+                            let b_offset = u64::from_le_bytes(manifest_buf[rec_offset+32..rec_offset+40].try_into().unwrap());
+                            if b_offset == r.block_offset {
+                                let comp_size = u32::from_le_bytes(manifest_buf[rec_offset+48..rec_offset+52].try_into().unwrap()) as usize;
+                                block_requests.push(VectoredRequestHelper {
+                                    offset: r.block_offset,
+                                    size: comp_size,
+                                });
+                                request_map.push((idx, r.block_offset, r.inner_offset, r.original_size, comp_size));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !block_requests.is_empty() {
+            use rayon::prelude::*;
+
+            // 1. Prepare vectored read requests to gather physical file data in parallel
+            let mut vectored_reqs: Vec<crate::vectored_reader::VectoredReadRequest> = block_requests
+                .iter()
+                .map(|req| crate::vectored_reader::VectoredReadRequest {
+                    offset: req.offset,
+                    buf: vec![0u8; req.size],
+                })
+                .collect();
+
+            // 2. Perform parallel scattered preads across PCIe NVMe channels
+            crate::vectored_reader::read_vectored(&self.file, &mut vectored_reqs)?;
+
+            // 3. Decompress the fetched blocks concurrently
+            let decompressed_blocks: Vec<Result<Vec<u8>, io::Error>> = vectored_reqs
+                .into_par_iter()
+                .map(|req| {
+                    let compressed_data = &req.buf;
+                    let encrypted = self.decryption_key.read().unwrap().is_some();
+                    let decompressed = if encrypted {
+                        let key_opt = *self.decryption_key.read().unwrap();
+                        let key = key_opt.ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::PermissionDenied, "Archive is encrypted, but no key provided")
+                        })?;
+                        let mut dec_buf = vec![0u8; compressed_data.len()];
+                        crypto::decrypt_block_inplace(compressed_data, &key, &mut dec_buf)?;
+                        codec::decompress(&dec_buf, self.dictionary.as_deref())
+                    } else {
+                        codec::decompress(compressed_data, self.dictionary.as_deref())
+                    }?;
+                    Ok(decompressed)
+                })
+                .collect();
+
+            // 4. Populate cache and results
+            for (i, res_block) in decompressed_blocks.into_iter().enumerate() {
+                let (idx, block_offset, inner_offset, original_size, comp_size) = request_map[i];
+                let block_data = res_block?;
+                let block = Arc::new(block_data);
+
+                // Reclaim physical memory pages from Buffer Cache immediately
+                self.advise_dontneed(block_offset, comp_size);
+
+                let mut cache = self.cache.lock().unwrap();
+                cache.block_cache.insert(block_offset, block.clone());
+                cache.block_cache_order.push(block_offset);
+
+                let start = inner_offset as usize;
+                let end = start + original_size as usize;
+                if end <= block.len() {
+                    results[idx] = Some(block[start..end].to_vec());
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     /// Given a list of upcoming file_ids, return unique block offsets to prefetch.
@@ -518,6 +700,9 @@ impl BetaReader {
 
         let block = Arc::new(decompressed);
 
+        // Instantly advise the OS to reclaim page cache for the compressed block
+        self.advise_dontneed(block_offset, compressed_size as usize);
+
         if let Some(ref shm) = self.shm_cache {
             shm.write_block(block_offset, &block);
         }
@@ -539,9 +724,10 @@ impl BetaReader {
     pub fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
         let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
+            let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
             let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-            let header_offset = if is_v4 { 64 } else { 48 };
-            let record_size = if is_v4 { 64 } else { 72 };
+            let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+            let record_size = if is_v4 || is_v5 { 64 } else { 72 };
             let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
             let num_records = records_size / record_size;
             
@@ -976,9 +1162,10 @@ impl BetaReader {
     pub fn get_block_info_and_compressed_data(&self, block_offset: u64) -> io::Result<(Vec<u8>, u32, bool)> {
         let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
+            let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
             let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-            let header_offset = if is_v4 { 64 } else { 48 };
-            let record_size = if is_v4 { 64 } else { 72 };
+            let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+            let record_size = if is_v4 || is_v5 { 64 } else { 72 };
             let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
             let num_records = records_size / record_size;
             
@@ -1104,6 +1291,24 @@ impl BetaReader {
         }
     }
 
+    fn advise_dontneed(&self, offset: u64, size: usize) {
+        #[cfg(target_family = "unix")]
+        {
+            let end = offset as usize + size;
+            if end <= self.mmap.len() {
+                unsafe {
+                    let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                    if page_size > 0 {
+                        let aligned_offset = (offset as usize / page_size) * page_size;
+                        let aligned_ptr = self.mmap.as_ptr().add(aligned_offset) as *mut libc::c_void;
+                        let aligned_size = ((offset as usize + size - aligned_offset + page_size - 1) / page_size) * page_size;
+                        libc::madvise(aligned_ptr, aligned_size, libc::MADV_DONTNEED);
+                    }
+                }
+            }
+        }
+    }
+
     fn advise_next_lookahead_locked(&self, prefetch: &PrefetchInner) {
         if prefetch.schedule.is_empty() {
             return;
@@ -1116,9 +1321,10 @@ impl BetaReader {
         for offset in upcoming_offsets {
             let size = if let Some((m_offset, m_size)) = self.flat_manifest_bytes {
                 let manifest_buf = &self.mmap[m_offset..m_offset + m_size];
+                let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
                 let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-                let header_offset = if is_v4 { 64 } else { 48 };
-                let record_size = if is_v4 { 64 } else { 72 };
+                let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+                let record_size = if is_v4 || is_v5 { 64 } else { 72 };
                 let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
                 let num_records = records_size / record_size;
                 

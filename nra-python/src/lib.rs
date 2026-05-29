@@ -232,6 +232,16 @@ impl BetaArchive {
         let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
         Ok(self.inner.next_block_offsets(&refs, max_blocks))
     }
+
+    pub fn release_block_memory(&self, block_offset: u64) -> PyResult<()> {
+        self.inner.release_block_memory(block_offset);
+        Ok(())
+    }
+
+    pub fn release_all_memory(&self) -> PyResult<()> {
+        self.inner.release_all_memory();
+        Ok(())
+    }
 }
 
 

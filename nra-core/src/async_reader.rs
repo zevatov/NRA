@@ -89,7 +89,9 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             .await?;
 
         // 4. Deserialize manifest (supports both legacy and flat V3/V4 manifests)
-        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3) || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
+        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3)
+            || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4)
+            || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
         let manifest = if is_flat {
             let flat = crate::manifest::FlatManifest::deserialize(&manifest_buf)?;
             flat.to_beta_manifest()

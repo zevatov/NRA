@@ -21,6 +21,8 @@ pub mod stream_writer;  // Streaming single-pass writer
 pub mod delta;    // Delta updates (append without rebuild)
 pub mod shm_cache; // Cross-process block cache in Shared Memory
 pub mod io_uring_reader; // io_uring async random access reader
+pub mod vectored_reader; // High-performance parallel vectored random-access reads
+pub mod varint_manifest; // Compact Landmarked Varint manifest indexes
 
 // Stage 4: Revenue-Critical Features
 pub mod sampler;        // Elastic Determinism + Mid-Epoch Resumption
@@ -35,6 +37,8 @@ pub use beta_writer::BetaWriter;
 pub use beta_reader::BetaReader;
 pub use async_reader::{AsyncRandomAccess, AsyncBetaReader};
 pub use io_uring_reader::IoUringReader;
+pub use vectored_reader::{VectoredReadRequest, read_vectored};
+pub use varint_manifest::VarintManifest;
 pub use codec::Codec;
 pub use crypto::{encrypt_block, decrypt_block, key_from_env};
 pub use metrics::{Metrics, MetricsSnapshot};

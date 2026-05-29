@@ -560,6 +560,7 @@ impl_manifest_serde!(BetaManifest);
 
 pub const MANIFEST_MAGIC_V3: &[u8; 4] = b"NRA\x03";
 pub const MANIFEST_MAGIC_V4: &[u8; 4] = b"NRA\x04";
+pub const MANIFEST_MAGIC_V5: &[u8; 4] = b"NRA\x05";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(64))]
@@ -595,8 +596,8 @@ pub struct FlatManifest {
 impl FlatManifest {
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        // 1. Magic (Default to V4 for new archives)
-        buf.extend_from_slice(MANIFEST_MAGIC_V4);
+        // 1. Magic (Default to V5 for new archives with Bloom filter)
+        buf.extend_from_slice(MANIFEST_MAGIC_V5);
         // 2. Summary header
         buf.extend_from_slice(&self.total_files.to_le_bytes());
         buf.extend_from_slice(&self.total_chunks.to_le_bytes());
@@ -609,7 +610,23 @@ impl FlatManifest {
         // 4. Padding for header to be exactly 64 bytes
         buf.extend_from_slice(&[0u8; 16]);
         
-        // 5. Records (each is 64 bytes aligned)
+        // 5. Header Bloom Filter (8KB / 65536 bits)
+        let mut bloom_filter = vec![0u8; 8192];
+        for rec in &self.records {
+            if let Some(name) = Self::get_string_from_table(&self.string_table, rec.string_offset) {
+                let hash_val = blake3::hash(name.as_bytes());
+                let bytes = hash_val.as_bytes();
+                let h1 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let h2 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let idx1 = (h1 % 65536) as usize;
+                let idx2 = (h2 % 65536) as usize;
+                bloom_filter[idx1 / 8] |= 1 << (idx1 % 8);
+                bloom_filter[idx2 / 8] |= 1 << (idx2 % 8);
+            }
+        }
+        buf.extend_from_slice(&bloom_filter);
+        
+        // 6. Records (each is 64 bytes aligned)
         let records_bytes = unsafe {
             std::slice::from_raw_parts(
                 self.records.as_ptr() as *const u8,
@@ -618,23 +635,36 @@ impl FlatManifest {
         };
         buf.extend_from_slice(records_bytes);
         
-        // 6. String table
+        // 7. String table
         buf.extend_from_slice(&self.string_table);
         
         buf
+    }
+
+    pub fn get_string_from_table(table: &[u8], offset: u32) -> Option<&str> {
+        let start = offset as usize;
+        if start >= table.len() {
+            return None;
+        }
+        let mut end = start;
+        while end < table.len() && table[end] != 0 {
+            end += 1;
+        }
+        std::str::from_utf8(&table[start..end]).ok()
     }
 
     pub fn deserialize(buf: &[u8]) -> Result<Self, std::io::Error> {
         if buf.len() < 48 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Flat manifest too short"));
         }
+        let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
         let is_v3 = buf.starts_with(MANIFEST_MAGIC_V3);
-        if !is_v3 && !is_v4 {
+        if !is_v3 && !is_v4 && !is_v5 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid flat manifest magic"));
         }
-        let header_offset = if is_v4 { 64 } else { 48 };
-        let record_size = if is_v4 { 64 } else { 72 };
+        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+        let record_size = if is_v4 || is_v5 { 64 } else { 72 };
 
         let total_files = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         let total_chunks = u32::from_le_bytes(buf[8..12].try_into().unwrap());
@@ -692,9 +722,28 @@ impl FlatManifest {
         if buf.len() < 48 {
             return None;
         }
+        let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
-        let header_offset = if is_v4 { 64 } else { 48 };
-        let record_size = if is_v4 { 64 } else { 72 };
+        
+        if is_v5 {
+            if buf.len() < 8256 {
+                return None;
+            }
+            let bloom_filter = &buf[64..8256];
+            let hash_val = blake3::hash(file_id.as_bytes());
+            let bytes = hash_val.as_bytes();
+            let h1 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let h2 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let idx1 = (h1 % 65536) as usize;
+            let idx2 = (h2 % 65536) as usize;
+            if (bloom_filter[idx1 / 8] & (1 << (idx1 % 8))) == 0 ||
+               (bloom_filter[idx2 / 8] & (1 << (idx2 % 8))) == 0 {
+                return None; // Guaranteed not present!
+            }
+        }
+
+        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+        let record_size = if is_v4 || is_v5 { 64 } else { 72 };
 
         let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
         if buf.len() < header_offset + records_size {
@@ -750,8 +799,9 @@ impl FlatManifest {
         if buf.len() < 48 {
             return None;
         }
+        let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
-        let header_offset = if is_v4 { 64 } else { 48 };
+        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
 
         let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
         let string_table_start = header_offset + records_size;
@@ -846,7 +896,7 @@ mod tests {
         };
 
         let serialized = manifest.serialize();
-        assert_eq!(&serialized[..4], b"NRA\x04");
+        assert_eq!(&serialized[..4], b"NRA\x05");
 
         let deserialized = FlatManifest::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.total_files, 2);

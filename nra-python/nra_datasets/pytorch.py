@@ -108,6 +108,13 @@ class NRAMapDataset(Dataset):
         from .curriculum import NRACurriculumSorter
         return NRACurriculumSorter(self)
 
+    def __del__(self):
+        if hasattr(self, "_archive") and self._archive is not None:
+            try:
+                self._archive.release_all_memory()
+            except Exception:
+                pass
+
     def __getstate__(self):
         state = self.__dict__.copy()
         state['_archive'] = None
@@ -384,21 +391,36 @@ class NRAIterableDataset(IterableDataset):
             schedule_ids = [self.file_ids[idx] for idx in indices]
             archive.set_prefetch_schedule(schedule_ids)
         
-        for idx in indices:
-            file_id = self.file_ids[idx]
-            try:
-                raw_bytes = archive.read_file(file_id)
-            except Exception as e:
-                logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
-                continue
+        try:
+            for idx in indices:
+                file_id = self.file_ids[idx]
+                try:
+                    raw_bytes = archive.read_file(file_id)
+                except Exception as e:
+                    logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
+                    continue
 
-            if self.transform is not None:
-                data = self.transform(raw_bytes)
-            elif self.return_tensors:
-                data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
-            else:
-                data = raw_bytes
-            yield file_id, data
+                if self.transform is not None:
+                    data = self.transform(raw_bytes)
+                elif self.return_tensors:
+                    data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
+                else:
+                    data = raw_bytes
+                yield file_id, data
+        finally:
+            try:
+                if self._archive is not None and not self.is_cloud:
+                    self._archive.release_all_memory()
+            except Exception:
+                pass
+
+    def __del__(self):
+        if hasattr(self, "_archive") and self._archive is not None:
+            try:
+                if not self.is_cloud:
+                    self._archive.release_all_memory()
+            except Exception:
+                pass
 
     def metrics(self) -> Dict[str, Any]:
         """Get the current snapshot of cloud streaming metrics (only applicable to Cloud sources)."""
