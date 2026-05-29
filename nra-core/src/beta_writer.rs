@@ -32,6 +32,7 @@ pub struct BetaWriter {
     pub metrics: Metrics,
     dictionary: Option<Vec<u8>>,
     pub raw_mode: bool,
+    pub varint_manifest: bool,
 }
 
 impl Default for BetaWriter {
@@ -52,7 +53,12 @@ impl BetaWriter {
             metrics: Metrics::new(),
             dictionary: None,
             raw_mode: false,
+            varint_manifest: false,
         }
+    }
+
+    pub fn set_varint_manifest(&mut self, enabled: bool) {
+        self.varint_manifest = enabled;
     }
 
     pub fn set_raw_mode(&mut self, enabled: bool) {
@@ -276,67 +282,86 @@ impl BetaWriter {
                 string_table.push(0); // null terminator
             }
 
-            let records_size = (self.recipes.len() * 64) as u64;
-            let manifest_size = 8256 + records_size + string_table.len() as u64;
-
-            // Recompute block offsets
-            let block_sizes: Vec<u64> = compressed_blocks.iter().map(|b| b.data.len() as u64).collect();
-            let mut block_offsets = vec![0u64; block_sizes.len()];
-            let mut current_offset = HEADER_SIZE as u64 + manifest_size;
-            for (i, &size) in block_sizes.iter().enumerate() {
-                current_offset = (current_offset + 4095) & !4095;
-                block_offsets[i] = current_offset;
-                current_offset += size;
-            }
-
-            // Build chunk meta lookup
-            // chunk_hash -> (block_offset, inner_offset, compressed_size, crc32, codec)
-            let mut chunk_meta_lookup = HashMap::new();
-            for (block_idx, block) in compressed_blocks.iter().enumerate() {
-                for &(ci, inner_offset, _) in &block.entries {
-                    let hash = *all_chunks[ci].0;
-                    chunk_meta_lookup.insert(hash, (
-                        block_offsets[block_idx],
-                        inner_offset as u32,
-                        block.data.len() as u32,
-                        block.crc32,
-                        block.codec,
-                    ));
-                }
-            }
-
-            // Create flat file records
-            let mut records = Vec::new();
-            for (idx, recipe) in self.recipes.iter().enumerate() {
-                let chunk_hash = recipe.chunk_hashes[0];
-                let &(block_offset, inner_offset, compressed_size, crc32, active_codec) = chunk_meta_lookup.get(&chunk_hash).unwrap();
-                
-                let flags = active_codec.tag() as u32 | if encryption_key.is_some() { 0x100 } else { 0 };
-
-                records.push(crate::manifest::FlatFileRecord {
-                    hash: chunk_hash,
-                    block_offset,
-                    inner_offset,
-                    original_size: recipe.original_size as u32,
-                    compressed_size,
-                    crc32,
-                    flags,
-                    string_offset: string_offsets[idx],
-                });
-            }
-
-            let uuid = crate::manifest::generate_uuid();
-            let flat_manifest = crate::manifest::FlatManifest {
-                total_files: self.recipes.len() as u32,
-                total_chunks: self.store.unique_chunk_count() as u32,
-                total_original_bytes: self.store.total_input_bytes,
-                total_stored_bytes: total_stored,
-                records,
-                string_table,
-                uuid,
+            let mut manifest_size = if self.varint_manifest {
+                (128 + self.recipes.len() * 45 + string_table.len()) as u64
+            } else {
+                let records_size = (self.recipes.len() * 64) as u64;
+                8256 + records_size + string_table.len() as u64
             };
 
-            let manifest_bytes = flat_manifest.serialize();
+            let mut manifest_bytes = Vec::new();
+
+            for _ in 0..3 {
+                // Recompute block offsets
+                let block_sizes: Vec<u64> = compressed_blocks.iter().map(|b| b.data.len() as u64).collect();
+                let mut block_offsets = vec![0u64; block_sizes.len()];
+                let mut current_offset = HEADER_SIZE as u64 + manifest_size;
+                for (i, &size) in block_sizes.iter().enumerate() {
+                    current_offset = (current_offset + 4095) & !4095;
+                    block_offsets[i] = current_offset;
+                    current_offset += size;
+                }
+
+                // Build chunk meta lookup
+                // chunk_hash -> (block_offset, inner_offset, compressed_size, crc32, codec)
+                let mut chunk_meta_lookup = HashMap::new();
+                for (block_idx, block) in compressed_blocks.iter().enumerate() {
+                    for &(ci, inner_offset, _) in &block.entries {
+                        let hash = *all_chunks[ci].0;
+                        chunk_meta_lookup.insert(hash, (
+                            block_offsets[block_idx],
+                            inner_offset as u32,
+                            block.data.len() as u32,
+                            block.crc32,
+                            block.codec,
+                        ));
+                    }
+                }
+
+                // Create flat file records
+                let mut records = Vec::new();
+                for (idx, recipe) in self.recipes.iter().enumerate() {
+                    let chunk_hash = recipe.chunk_hashes[0];
+                    let &(block_offset, inner_offset, compressed_size, crc32, active_codec) = chunk_meta_lookup.get(&chunk_hash).unwrap();
+                    
+                    let flags = active_codec.tag() as u32 | if encryption_key.is_some() { 0x100 } else { 0 };
+
+                    records.push(crate::manifest::FlatFileRecord {
+                        hash: chunk_hash,
+                        block_offset,
+                        inner_offset,
+                        original_size: recipe.original_size as u32,
+                        compressed_size,
+                        crc32,
+                        flags,
+                        string_offset: string_offsets[idx],
+                    });
+                }
+
+                let uuid = crate::manifest::generate_uuid();
+                let flat_manifest = crate::manifest::FlatManifest {
+                    total_files: self.recipes.len() as u32,
+                    total_chunks: self.store.unique_chunk_count() as u32,
+                    total_original_bytes: self.store.total_input_bytes,
+                    total_stored_bytes: total_stored,
+                    records,
+                    string_table: string_table.clone(),
+                    uuid,
+                };
+
+                manifest_bytes = if self.varint_manifest {
+                    let varint_man = crate::varint_manifest::VarintManifest::from_flat_manifest(&flat_manifest);
+                    varint_man.serialize()
+                } else {
+                    flat_manifest.serialize()
+                };
+
+                if manifest_bytes.len() as u64 == manifest_size {
+                    break;
+                }
+                manifest_size = manifest_bytes.len() as u64;
+            }
+
             let header = NraHeader::new(manifest_bytes.len() as u64, HEADER_SIZE as u64 + manifest_bytes.len() as u64);
 
             // Write flat manifest format
