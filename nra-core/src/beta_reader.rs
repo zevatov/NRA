@@ -1596,6 +1596,29 @@ mod tests {
             std::fs::remove_file(&dir).ok();
         }
     }
+
+    #[test]
+    fn test_holographic_partial_read() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("holographic.nra");
+
+        // 1. Pack some mock data
+        let mut writer = crate::beta_writer::BetaWriter::new();
+        writer.add_file("file1.bin", b"Hello holographic progressive loading! This is structured mock data of significant length.");
+        writer.save(&archive_path).unwrap();
+
+        // 2. Open and perform partial holographic reads
+        let reader = BetaReader::open(&archive_path).unwrap();
+        let mut buf1 = vec![0u8; 5];
+        let read1 = reader.read_file_into("file1.bin", &mut buf1).unwrap();
+        assert_eq!(read1, 5);
+        assert_eq!(&buf1, b"Hello");
+
+        let mut buf2 = vec![0u8; 11];
+        let read2 = reader.read_file_into("file1.bin", &mut buf2).unwrap();
+        assert_eq!(read2, 11);
+        assert_eq!(&buf2, b"Hello holog");
+    }
 }
 
 fn get_free_memory() -> Option<u64> {
