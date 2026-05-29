@@ -296,5 +296,53 @@ class TestPyTorchDatasets(unittest.TestCase):
         self.assertEqual(total_read, self.num_files)
         print("[TEST] test_nra_map_dataset_dataloader_workers passed!")
 
+    def test_nra_curriculum_sorting(self):
+        """Test curriculum-aware sorting and physical block mapping."""
+        print("\n[TEST] Starting test_nra_curriculum_sorting...")
+        
+        # 1. Initialize MapDataset
+        dataset = NRAMapDataset(self.nra_path)
+        original_order = list(dataset.file_ids)
+        
+        # 2. Initialize Sorter
+        sorter = nra_datasets.NRACurriculumSorter(dataset)
+        
+        # Verify block query works and is populated
+        for fid in original_order:
+            self.assertIn(fid, sorter.file_to_block)
+            block_offset = sorter.file_to_block[fid]
+            print(f"[TEST] File: {fid} -> Block Offset: {block_offset}")
+            
+        # 3. Simulate training losses
+        # Let's say odd file IDs are easy, even file IDs are hard
+        for i, fid in enumerate(original_order):
+            loss = 0.1 if i % 2 != 0 else 5.5
+            sorter.update_loss(fid, loss)
+            
+        # 4. Sort and apply curriculum: easy_to_hard
+        sorter.apply_curriculum(strategy="easy_to_hard")
+        
+        # Verify order
+        sorted_order = list(dataset.file_ids)
+        self.assertEqual(len(sorted_order), len(original_order))
+        
+        # The first half should be odd indexes from original_order (loss = 0.1)
+        for i in range(len(sorted_order) // 2):
+            fid = sorted_order[i]
+            orig_idx = original_order.index(fid)
+            self.assertTrue(orig_idx % 2 != 0, f"Expected odd index, got {orig_idx} for {fid}")
+            
+        # 5. Apply block average sorting
+        sorter.apply_curriculum(strategy="block_average_easy_to_hard")
+        block_sorted_order = list(dataset.file_ids)
+        self.assertEqual(len(block_sorted_order), len(original_order))
+        
+        # Ensure we can still access the dataset normally
+        for i in range(len(dataset)):
+            fid, data = dataset[i]
+            self.assertEqual(data, self.file_content[fid])
+            
+        print("[TEST] test_nra_curriculum_sorting passed!")
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,8 @@ class NRAMapDataset(Dataset):
         self, 
         archive_path: str, 
         transform: Optional[Callable[[bytes], Any]] = None,
-        return_tensors: bool = False
+        return_tensors: bool = False,
+        holographic_ratio: Optional[float] = None
     ):
         """
         Initialize the local NRA dataset.
@@ -47,6 +48,7 @@ class NRAMapDataset(Dataset):
             transform: Optional callable to transform the raw bytes of each file.
             return_tensors: If True (default), automatically wraps raw bytes in zero-copy torch.Tensors
                             to enable PyTorch Shared Memory IPC across workers.
+            holographic_ratio: If provided (0.0 < ratio <= 1.0), reads only a partial holographic slice of the file.
         """
         self.archive_path = os.path.abspath(archive_path)
         if not os.path.exists(self.archive_path):
@@ -54,6 +56,7 @@ class NRAMapDataset(Dataset):
             
         self.transform = transform
         self.return_tensors = return_tensors
+        self.holographic_ratio = holographic_ratio
         
         # Read the file list in the main process to establish dataset size
         temp_archive = nra.BetaArchive(self.archive_path)
@@ -82,7 +85,10 @@ class NRAMapDataset(Dataset):
         archive = self._get_archive()
         file_id = self.file_ids[idx]
         try:
-            raw_bytes = archive.read_file(file_id)
+            if self.holographic_ratio is not None:
+                raw_bytes = archive.read_file_holographic(file_id, self.holographic_ratio)
+            else:
+                raw_bytes = archive.read_file(file_id)
         except Exception as e:
             raise KeyError(f"Failed to read file_id '{file_id}' at index {idx} from archive: {e}")
 
@@ -93,6 +99,14 @@ class NRAMapDataset(Dataset):
         else:
             data = raw_bytes
         return file_id, data
+
+    def get_curriculum_sorter(self) -> Any:
+        """
+        Create and return a curriculum sorter (NRACurriculumSorter) for this dataset
+        to easily track losses and reorder dataset samples.
+        """
+        from .curriculum import NRACurriculumSorter
+        return NRACurriculumSorter(self)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -124,7 +138,8 @@ class NRACloudDataset(Dataset):
         url: str, 
         transform: Optional[Callable[[bytes], Any]] = None,
         prefetch_lookahead: int = 16,
-        return_tensors: bool = False
+        return_tensors: bool = False,
+        holographic_ratio: Optional[float] = None
     ):
         """
         Initialize the Cloud NRA dataset.
@@ -136,6 +151,7 @@ class NRACloudDataset(Dataset):
                                 Set to 0 to disable prefetching.
             return_tensors: If True (default), automatically wraps raw bytes in zero-copy torch.Tensors
                             to enable PyTorch Shared Memory IPC across workers.
+            holographic_ratio: If provided (0.0 < ratio <= 1.0), reads only a partial holographic slice of the file.
         """
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"NRACloudDataset requires an HTTP/HTTPS URL, got: {url}")
@@ -143,6 +159,7 @@ class NRACloudDataset(Dataset):
         self.url = url
         self.transform = transform
         self.return_tensors = return_tensors
+        self.holographic_ratio = holographic_ratio
         
         env_prefetch = os.environ.get("NRA_PREFETCH_DEPTH")
         if env_prefetch is not None:
@@ -189,7 +206,10 @@ class NRACloudDataset(Dataset):
 
         # 2. Fetch target file (may hit cache or perform HTTP Range request)
         try:
-            raw_bytes = archive.read_file(file_id)
+            if self.holographic_ratio is not None:
+                raw_bytes = archive.read_file_holographic(file_id, self.holographic_ratio)
+            else:
+                raw_bytes = archive.read_file(file_id)
         except Exception as e:
             raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx}: {e}")
 
@@ -200,6 +220,14 @@ class NRACloudDataset(Dataset):
         else:
             data = raw_bytes
         return file_id, data
+
+    def get_curriculum_sorter(self) -> Any:
+        """
+        Create and return a curriculum sorter (NRACurriculumSorter) for this dataset
+        to easily track losses and reorder dataset samples.
+        """
+        from .curriculum import NRACurriculumSorter
+        return NRACurriculumSorter(self)
 
     def metrics(self) -> Dict[str, Any]:
         """Get the current snapshot of cloud streaming metrics (cache hits, misses, etc.)."""

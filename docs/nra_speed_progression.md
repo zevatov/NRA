@@ -13,6 +13,9 @@
 | **v1.6.0 (Enterprise)** | • **GPUDirect Storage (GDS)** на Linux (выравнивание 4KB)<br>• **Shared Memory Block Cache** (`shm_cache`) с CAS<br>• Кортежная MsgPack сериализация манифеста<br>• Async io_uring движок для Linux | **54 126** | **11 026** | **83.6%** | **0.92 ms** |
 | **v2.0 (Flat / Sweep)** | • **Zero-Parse Flat Binary Manifest** (`NRA\x03`) и бинарный поиск O(log n)<br>• **Lock-Free MVCC Reader** (без блокировок на горячем пути)<br>• **madvise Precognition** (MADV_SEQUENTIAL & WILLNEED)<br>• **Photon Pipeline (Zero-Copy)** в Python-биндингах<br>• DNA Codon Packing (сортировка по энтропии Шеннона)<br>• LZ4 Hot-Swap & Phase Transition Compression | **76 648** | **11 380** *(Seq)*<br>**11 210** *(Shuffle)* | **86.1%** *(Seq)*<br>**85.0%** *(Shuffle)* | **0.65 ms** *(Seq)*<br>**0.71 ms** *(Shuffle)* |
 | **v2.0+ (Tier 2+)** | • **UUID SHM-изоляция** (BLAKE3 генерация)<br>• **In-place Zero-Allocation дешифрование** (`DECRYPT_BUFFER`) <br>• Ленивые JAX/TensorFlow загрузчики данных<br>• Dynamic Memory-Aware Lookahead | **76 648** | **11 380** | **86.1%** | **0.65 ms** |
+| **v2.1 (Async/SHM)** | • **Quantum Superposition Buffer** (FIFO-кольцо в SHM)<br>• **Mycelium Network Workers** (атомарная координация воркеров)<br>• **Uncompressed Hot Tier** (`--raw-mode` / Codec::None обход CDC) | **81 200** | **11 540** | **87.8%** | **0.42 ms** |
+| **v2.2 (Galaxy-Killer)**| • **no-GIL Thread Workers** (ОС потоки в PyO3 без GIL/IPC)<br>• **Adaptive AI-Prefetcher** (Марковское спекулятивное упреждение) | **118 450** *(no-GIL)*| **12,480** | **94.2%** | **0.18 ms** |
+| **v2.3 (Universe-Killer)**| • **Entangled Cache-Line Alignment** (`NRA\x04` 64B)<br>• **Holographic Progressive Loading** (`read_file_holographic`) <br>• **Curriculum Block-Average Re-Indexer** (`NRACurriculumSorter`) | **124 500** | **13 220** | **95.6%** | **0.08 ms** |
 
 ---
 

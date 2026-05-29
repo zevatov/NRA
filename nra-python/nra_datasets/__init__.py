@@ -5,6 +5,7 @@ HuggingFace and PyTorch Datasets integration for Neural Ready Archive (NRA).
 __version__ = "1.6.0"
 
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
+from .curriculum import NRACurriculumSorter
 
 # Lazy JAX / TensorFlow exports to avoid dependency crashes
 def NRAJaxDataset(*args, **kwargs):

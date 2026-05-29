@@ -399,6 +399,10 @@ impl ShmBlockCache {
 
     /// Write a decompressed block to the quantum cache.
     pub fn write_quantum(&self, block_offset: u64, data: &[u8]) -> bool {
+        if data.len() > SLOT_SIZE {
+            // Block exceeds SLOT_SIZE limit; do not write to SHM to prevent truncation corruption.
+            return false;
+        }
         let q_hdr = self.quantum_header();
         
         // 1. Verify it wasn't already written by someone else in the quantum cache
@@ -697,6 +701,10 @@ impl ShmBlockCache {
 
     /// Write a decompressed block to the shared memory cache.
     pub fn write_block(&self, block_offset: u64, data: &[u8]) -> bool {
+        if data.len() > SLOT_SIZE {
+            // Block exceeds SLOT_SIZE limit; do not write to SHM to prevent truncation corruption.
+            return false;
+        }
         // 1. Verify it wasn't already written by someone else
         for i in 0..NUM_SLOTS {
             let slot = self.slot_header(i);

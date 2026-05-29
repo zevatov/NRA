@@ -88,8 +88,14 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             .read_at(header.manifest_offset, header.manifest_size as usize)
             .await?;
 
-        // 4. Deserialize manifest
-        let manifest = BetaManifest::deserialize(&manifest_buf)?;
+        // 4. Deserialize manifest (supports both legacy and flat V3/V4 manifests)
+        let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3) || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
+        let manifest = if is_flat {
+            let flat = crate::manifest::FlatManifest::deserialize(&manifest_buf)?;
+            flat.to_beta_manifest()
+        } else {
+            BetaManifest::deserialize(&manifest_buf)?
+        };
 
         // 5. Decode Zstd dictionary if present (CRIT-1 fix)
         let dictionary = if let Some(dict_b64) = &manifest.dictionary {
@@ -159,6 +165,19 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         }
         offsets.truncate(max_blocks);
         offsets
+    }
+
+    /// Retrieve the physical block offset of the first chunk of a file.
+    /// Useful for curriculum-aware sorting and block locality optimization.
+    pub fn get_file_block_offset(&self, file_id: &str) -> Option<u64> {
+        if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == file_id) {
+            if let Some(chunk_hash) = file_record.chunks.first() {
+                if let Some(&idx) = self.chunk_index.get(chunk_hash) {
+                    return Some(self.manifest.chunk_table[idx].offset);
+                }
+            }
+        }
+        None
     }
 
     /// Read and reconstruct a file asynchronously.

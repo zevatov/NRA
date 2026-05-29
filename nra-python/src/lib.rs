@@ -128,6 +128,25 @@ impl BetaArchive {
         Ok(py_bytes.into())
     }
 
+    pub fn read_file_holographic(&self, py: Python<'_>, file_id: &str, ratio: f32) -> PyResult<PyObject> {
+        if ratio <= 0.0 || ratio > 1.0 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>("Holographic ratio must be in range (0.0, 1.0]"));
+        }
+        let full_size = self.inner.file_size(file_id).ok_or_else(|| {
+            PyKeyError::new_err(format!("File '{}' not found in BETA archive", file_id))
+        })? as usize;
+
+        let holographic_size = ((full_size as f32 * ratio) as usize).max(1);
+
+        let py_bytes = pyo3::types::PyBytes::new_bound_with(py, holographic_size, |buf| {
+            self.inner.read_file_into(file_id, buf).map_err(|e| {
+                PyErr::new::<PyIOError, _>(format!("Failed to read holographic file: {}", e))
+            })?;
+            Ok::<(), PyErr>(())
+        })?;
+        Ok(py_bytes.into())
+    }
+
     pub fn len(&self) -> PyResult<usize> {
         Ok(self.inner.manifest().summary.total_files as usize)
     }
@@ -188,6 +207,30 @@ impl BetaArchive {
                 }
             }
         });
+    }
+
+    pub fn metrics(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let snap = self.inner.metrics_snapshot();
+        let dict = pyo3::types::PyDict::new_bound(py);
+        dict.set_item("chunks_read", snap.chunks_read)?;
+        dict.set_item("bytes_streamed", snap.bytes_streamed)?;
+        dict.set_item("cache_hits", snap.cache_hits)?;
+        dict.set_item("cache_misses", snap.cache_misses)?;
+        dict.set_item("cache_hit_rate", snap.cache_hit_rate)?;
+        dict.set_item("blocks_decompressed", snap.blocks_decompressed)?;
+        dict.set_item("files_read", snap.files_read)?;
+        dict.set_item("bytes_written", snap.bytes_written)?;
+        dict.set_item("rtt_ms", snap.rtt_ms)?;
+        Ok(dict.into())
+    }
+
+    pub fn get_file_block_offset(&self, file_id: &str) -> PyResult<Option<u64>> {
+        Ok(self.inner.get_file_block_offset(file_id))
+    }
+
+    pub fn next_block_offsets(&self, upcoming_file_ids: Vec<String>, max_blocks: usize) -> PyResult<Vec<u64>> {
+        let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
+        Ok(self.inner.next_block_offsets(&refs, max_blocks))
     }
 }
 
@@ -287,6 +330,36 @@ impl CloudArchive {
         }
     }
 
+    pub fn read_file_holographic(&self, py: Python<'_>, file_id: &str, ratio: f32) -> PyResult<PyObject> {
+        if ratio <= 0.0 || ratio > 1.0 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>("Holographic ratio must be in range (0.0, 1.0]"));
+        }
+        let inner = self.inner.clone();
+        let rt = self.rt.clone();
+        let file_id_str = file_id.to_string();
+
+        let result = py.allow_threads(move || {
+            rt.block_on(async move {
+                inner.read_file(&file_id_str).await
+            })
+        });
+
+        match result {
+            Ok(data) => {
+                let holographic_size = ((data.len() as f32 * ratio) as usize).max(1);
+                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data[..holographic_size]);
+                Ok(py_bytes.into())
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Err(PyKeyError::new_err(format!("File '{}' not found in cloud archive", file_id)))
+                } else {
+                    Err(PyIOError::new_err(format!("Failed to read holographic file from cloud: {}", e)))
+                }
+            }
+        }
+    }
+
     pub fn __getitem__(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
         self.read_file(py, file_id)
     }
@@ -301,6 +374,10 @@ impl CloudArchive {
     pub fn next_block_offsets(&self, upcoming_file_ids: Vec<String>, max_blocks: usize) -> Vec<u64> {
         let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
         self.inner.next_block_offsets(&refs, max_blocks)
+    }
+
+    pub fn get_file_block_offset(&self, file_id: &str) -> PyResult<Option<u64>> {
+        Ok(self.inner.get_file_block_offset(file_id))
     }
 
     /// Retrieve a snapshot of the current cloud streaming metrics.

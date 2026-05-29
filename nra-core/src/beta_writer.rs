@@ -276,8 +276,8 @@ impl BetaWriter {
                 string_table.push(0); // null terminator
             }
 
-            let records_size = (self.recipes.len() * 72) as u64;
-            let manifest_size = 48 + records_size + string_table.len() as u64;
+            let records_size = (self.recipes.len() * 64) as u64;
+            let manifest_size = 64 + records_size + string_table.len() as u64;
 
             // Recompute block offsets
             let block_sizes: Vec<u64> = compressed_blocks.iter().map(|b| b.data.len() as u64).collect();
@@ -322,7 +322,6 @@ impl BetaWriter {
                     crc32,
                     flags,
                     string_offset: string_offsets[idx],
-                    _padding: 0,
                 });
             }
 
