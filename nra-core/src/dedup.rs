@@ -97,7 +97,14 @@ fn is_compressed_file(file_name: &str) -> bool {
 }
 
 pub fn chunk_data_raw(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
-    let hash: [u8; 32] = blake3::hash(data).into();
+    let transposed;
+    let data_to_use = if let Some(t) = crate::bit_slicer::transpose_bytes_if_embedding(file_id, data) {
+        transposed = t;
+        &transposed
+    } else {
+        data
+    };
+    let hash: [u8; 32] = blake3::hash(data_to_use).into();
     let recipe = FileRecipe {
         file_id: file_id.to_string(),
         original_size: data.len() as u64,
@@ -105,16 +112,24 @@ pub fn chunk_data_raw(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
     };
     let chunks = vec![Chunk {
         hash,
-        data: data.to_vec(),
+        data: data_to_use.to_vec(),
     }];
     (recipe, chunks)
 }
 
 pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
+    let transposed;
+    let data_to_use = if let Some(t) = crate::bit_slicer::transpose_bytes_if_embedding(file_id, data) {
+        transposed = t;
+        &transposed
+    } else {
+        data
+    };
+
     let mut chunk_hashes = Vec::new();
     let mut chunks = Vec::new();
 
-    if data.is_empty() {
+    if data_to_use.is_empty() {
         return (
             FileRecipe {
                 file_id: file_id.to_string(),
@@ -131,11 +146,11 @@ pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
         .unwrap_or(true);
 
     if bypass_enabled && is_compressed_file(file_id) {
-        let hash: [u8; 32] = blake3::hash(data).into();
+        let hash: [u8; 32] = blake3::hash(data_to_use).into();
         chunk_hashes.push(hash);
         chunks.push(Chunk {
             hash,
-            data: data.to_vec(),
+            data: data_to_use.to_vec(),
         });
         (
             FileRecipe {
@@ -159,10 +174,10 @@ pub fn chunk_data(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(CDC_MAX_SIZE);
 
-        let chunker = FastCDC::new(data, min_size, avg_size, max_size);
+        let chunker = FastCDC::new(data_to_use, min_size, avg_size, max_size);
 
         for chunk_entry in chunker {
-            let chunk_data = &data[chunk_entry.offset..chunk_entry.offset + chunk_entry.length];
+            let chunk_data = &data_to_use[chunk_entry.offset..chunk_entry.offset + chunk_entry.length];
             let hash: [u8; 32] = blake3::hash(chunk_data).into();
             
             chunk_hashes.push(hash);

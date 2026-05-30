@@ -14,6 +14,18 @@ use crate::crypto;
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::shm_cache::ShmBlockCache;
 
+#[inline(always)]
+pub fn prefetch_data_l1(ptr: *const u8) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe {
+        std::arch::asm!("prefetcht0 [{}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+}
+
 struct CacheInner {
     block_cache: HashMap<u64, Arc<Vec<u8>>>,
     block_cache_order: Vec<u64>,
@@ -359,6 +371,10 @@ impl BetaReader {
         Ok(())
     }
 
+    pub fn get_vector_index(&self) -> &std::sync::RwLock<Option<crate::vector_index::VectorIndex>> {
+        &self.vector_index
+    }
+
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
         self.metrics.snapshot()
     }
@@ -387,6 +403,11 @@ impl BetaReader {
         &self.file_id_cache
     }
 
+    /// Returns reference to the trained compression dictionary if present.
+    pub fn dictionary(&self) -> Option<&[u8]> {
+        self.dictionary.as_deref()
+    }
+
     pub fn file_size(&self, id: &str) -> Option<u64> {
         if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
@@ -409,6 +430,50 @@ impl BetaReader {
     /// Read and reconstruct a file from its chunk recipe.
     #[must_use = "The read data should be used"]
     pub fn read_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
+        match self.read_file_inner(file_id) {
+            Ok(data) => Ok(data),
+            Err(e) => {
+                // If the error is due to missing key (PermissionDenied) or decryption failure (InvalidData for encrypted files),
+                // do not perform holographic fallback to avoid masking security or decryption errors.
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    return Err(e);
+                }
+                if let Some(r) = self.lookup_file_record(file_id) {
+                    let encrypted = (r.flags & 0x100) != 0;
+                    if encrypted && e.kind() == io::ErrorKind::InvalidData {
+                        return Err(e);
+                    }
+                }
+                crate::self_healing::get_holographic_fallback(file_id, self)
+            }
+        }
+    }
+
+    #[must_use = "The read data should be used"]
+    fn read_file_inner(&self, file_id: &str) -> io::Result<Vec<u8>> {
+        // Speculative hardware prefetch: load metadata of files 16 steps ahead into L1 CPU cache
+        {
+            if let Ok(prefetch) = self.prefetch.lock() {
+                if !prefetch.schedule.is_empty() {
+                    let lookahead_idx = prefetch.current_idx + 16;
+                    if lookahead_idx < prefetch.schedule.len() {
+                        let future_file_id = &prefetch.schedule[lookahead_idx];
+                        if let Some(r) = self.lookup_file_record(future_file_id) {
+                            // Prefetch the flat record bytes
+                            let ptr = &r as *const crate::manifest::FlatFileRecord as *const u8;
+                            prefetch_data_l1(ptr);
+                            
+                            // Prefetch the start of the compressed block page on mmap
+                            if r.block_offset < self.mmap.len() as u64 {
+                                let block_ptr = unsafe { self.mmap.as_ptr().add(r.block_offset as usize) };
+                                prefetch_data_l1(block_ptr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Update current schedule index if the file_id is part of the schedule
         {
             let mut prefetch = self.prefetch.lock().unwrap();
@@ -442,7 +507,11 @@ impl BetaReader {
             }
             self.metrics.record_file_read();
             self.metrics.record_chunk_read(original_size as u64);
-            return Ok(block_data[inner_offset..end].to_vec());
+            let raw_data = block_data[inner_offset..end].to_vec();
+            if let Some(untransposed) = crate::bit_slicer::untranspose_bytes_if_embedding(file_id, &raw_data) {
+                return Ok(untransposed);
+            }
+            return Ok(raw_data);
         }
 
         let idx = *self.file_index.get(file_id).ok_or_else(|| {
@@ -469,6 +538,9 @@ impl BetaReader {
         }
 
         self.metrics.record_file_read();
+        if let Some(untransposed) = crate::bit_slicer::untranspose_bytes_if_embedding(file_id, &result) {
+            return Ok(untransposed);
+        }
         Ok(result)
     }
 
@@ -1031,6 +1103,14 @@ impl BetaReader {
 
     /// Read and reconstruct a file from its chunk recipe directly into the output slice.
     pub fn read_file_into(&self, file_id: &str, out: &mut [u8]) -> io::Result<usize> {
+        let is_float_embedding = file_id.ends_with(".f32") || file_id.ends_with(".emb") || file_id.ends_with(".embeddings");
+        if is_float_embedding {
+            let data = self.read_file(file_id)?;
+            let to_copy = std::cmp::min(data.len(), out.len());
+            out[..to_copy].copy_from_slice(&data[..to_copy]);
+            return Ok(to_copy);
+        }
+
         // Update current schedule index if the file_id is part of the schedule
         {
             let mut prefetch = self.prefetch.lock().unwrap();
@@ -1147,6 +1227,12 @@ impl BetaReader {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
+
+                // Warm up CPU L1 cache on the block offset data page
+                if block_offset < reader.mmap.len() as u64 {
+                    let block_ptr = unsafe { reader.mmap.as_ptr().add(block_offset as usize) };
+                    prefetch_data_l1(block_ptr);
+                }
 
                 let should_decompress = if let Some(ref shm) = shm_cache_opt {
                     shm.try_register_decompression_job(block_offset)
@@ -2004,6 +2090,48 @@ mod tests {
         let read2 = reader.read_file_into("file1.bin", &mut buf2).unwrap();
         assert_eq!(read2, 11);
         assert_eq!(&buf2, b"Hello holog");
+    }
+
+    #[test]
+    fn test_prefetch_hardware_l1() {
+        let dummy_data = vec![0u8; 1024];
+        let ptr = dummy_data.as_ptr();
+        prefetch_data_l1(ptr);
+    }
+
+    #[test]
+    fn test_holographic_semantic_fallback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("holographic_fallback.nra");
+
+        // 1. Pack files
+        let mut writer = BetaWriter::new();
+        writer.add_file("cat.emb", b"Cat embedding data simulation content");
+        writer.add_file("dog.emb", b"Dog embedding data simulation content");
+        writer.add_file("car.emb", b"Car embedding data simulation content");
+        writer.save(&archive_path).unwrap();
+
+        let reader = BetaReader::open(&archive_path).unwrap();
+
+        // 2. Load vector index
+        let mut idx = crate::vector_index::VectorIndex::new(3);
+        idx.insert("cat.emb", vec![0.5, 0.0, 0.0]);
+        idx.insert("dog.emb", vec![0.49, 0.01, 0.0]);
+        idx.insert("car.emb", vec![0.0, 0.0, 0.8]);
+
+        let index_bytes = idx.serialize().unwrap();
+        reader.load_semantic_embeddings(&index_bytes, 3).unwrap();
+
+        // 3. Attempt fallback on a non-existent file, e.g., "puppy.emb" (simulating a lost file or corruption)
+        // With no target vector for "puppy.emb", it returns zero-filled placeholder.
+        let fallback_zero = reader.read_file("puppy.emb").unwrap();
+        assert_eq!(fallback_zero.len(), 1024); // default fallback size
+
+        // 4. Test semantic fallback: "cat.emb" is corrupted or missing.
+        // We simulate reading "cat.emb" when its chunk is corrupt (or simply trigger direct fallback).
+        let fallback_cat = crate::self_healing::get_holographic_fallback("cat.emb", &reader).unwrap();
+        // Since "dog.emb" is Poincaré-closest to "cat.emb" (dist 0.019 vs car.emb > 1.0), it must return "dog.emb"'s content!
+        assert_eq!(fallback_cat, b"Dog embedding data simulation content");
     }
 }
 

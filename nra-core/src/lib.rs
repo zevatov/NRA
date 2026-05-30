@@ -28,6 +28,9 @@ pub mod varint_manifest; // Compact Landmarked Varint manifest indexes
 pub mod sampler;        // Elastic Determinism + Mid-Epoch Resumption
 pub mod vector_index;   // Embedded ANN for RAG pipelines
 pub mod lensing;        // Gravitational Lensing Hilbert layout
+pub mod recovery;       // Dataset check and self-healing recovery
+pub mod bit_slicer;     // Floating point transposition for embedding compaction
+pub mod self_healing;   // Poincaré holographic semantic prefetch & XOR correction
 
 pub use format::{FORMAT_VERSION, HEADER_SIZE, MAGIC_BYTES, NraHeader};
 pub use manifest::{Compression, EmbeddingSpace, FileRecord, FileVector, Manifest};
@@ -44,3 +47,6 @@ pub use codec::Codec;
 pub use crypto::{encrypt_block, decrypt_block, key_from_env};
 pub use metrics::{Metrics, MetricsSnapshot};
 pub use lensing::sort_by_lensing;
+pub use recovery::{check_archive_integrity, recover_archive, ArchiveIntegrityReport};
+pub use bit_slicer::{transpose_f32, untranspose_f32, untranspose_f32_into, transpose_bytes_if_embedding, untranspose_bytes_if_embedding};
+pub use self_healing::{generate_parity_block, reconstruct_via_parity, get_holographic_fallback};

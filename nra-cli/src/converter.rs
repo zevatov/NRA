@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
-use nra_core::dedup::chunk_data;
 use nra_core::BetaWriter;
 use rayon::prelude::*;
 use std::fs::File;

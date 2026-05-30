@@ -177,6 +177,22 @@ enum Commands {
         #[arg(short, long)]
         input: PathBuf,
     },
+    /// Check details of archive block integrity and detect corrupted bytes
+    CheckBeta {
+        /// Input .nra BETA archive to check
+        #[arg(short, long)]
+        input: PathBuf,
+    },
+    /// Recover corrupted blocks and reconstruct the manifest (Self-Healing)
+    RecoverBeta {
+        /// Input .nra BETA archive to recover
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Recovered output .nra file
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Push a directory to a remote NRA Registry server via tar streaming
     Push {
         /// Input directory containing files to pack
@@ -433,6 +449,47 @@ fn stream_beta(url: &str, file_id: &str, output: Option<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+fn check_beta_archive(input: &Path) -> Result<()> {
+    println!("🩺 Scanning NRA BETA archive blocks for integrity: {}", input.display());
+    let report = nra_core::recovery::check_archive_integrity(input)?;
+    
+    println!("\n📊 NRA Integrity Scan Results:");
+    println!("   Total chunks in manifest: {}", report.total_chunks);
+    println!("   Verified intact chunks:   {}", report.verified_chunks);
+    println!("   Corrupted chunks:          {}", report.corrupted_chunks.len());
+    
+    if !report.corrupted_chunks.is_empty() {
+        println!("\n🚨 Corrupted Chunks Details:");
+        for (hash, idx, reason) in &report.corrupted_chunks {
+            println!("     - Chunk #{} (hash: {}) : {}", idx, nra_core::recovery::to_hex(hash), reason);
+        }
+    }
+
+    println!("\n   Total files in manifest:  {}", report.total_files);
+    println!("   Intact files (recoverable): {}", report.intact_files);
+    println!("   Corrupted files (isolated):  {}", report.corrupted_files.len());
+
+    if !report.corrupted_files.is_empty() {
+        println!("\n🚨 Corrupted Files (references missing chunks):");
+        for (file_id, reason) in &report.corrupted_files {
+            println!("     - {} : {}", file_id, reason);
+        }
+    }
+
+    if report.corrupted_chunks.is_empty() {
+        println!("\n✅ All block checks passed. The archive is 100% healthy.");
+    } else {
+        println!("\n⚠️  Archive has corruption. Run 'nra-cli recover-beta -i <archive> -o <recovered>' to reconstruct.");
+    }
+
+    Ok(())
+}
+
+fn recover_beta_archive(input: &Path, output: &Path) -> Result<()> {
+    nra_core::recovery::recover_archive(input, output)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -457,6 +514,8 @@ fn main() -> Result<()> {
         Commands::UnpackBeta { input, output } => unpack_beta(&input, &output)?,
         Commands::InfoBeta { input, verbose } => info_beta(&input, verbose)?,
         Commands::VerifyBeta { input } => verify_beta_archive(&input)?,
+        Commands::CheckBeta { input } => check_beta_archive(&input)?,
+        Commands::RecoverBeta { input, output } => recover_beta_archive(&input, &output)?,
         Commands::Push { input, url } => push_directory(&input, &url)?,
     }
 

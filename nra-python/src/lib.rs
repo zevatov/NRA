@@ -115,17 +115,15 @@ impl BetaArchive {
     }
 
     pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
-        let size = self.inner.file_size(file_id).ok_or_else(|| {
-            PyKeyError::new_err(format!("File '{}' not found in BETA archive", file_id))
-        })? as usize;
-
-        let py_bytes = pyo3::types::PyBytes::new_bound_with(py, size, |buf| {
-            self.inner.read_file_into(file_id, buf).map_err(|e| {
-                PyErr::new::<PyIOError, _>(format!("Failed to read file: {}", e))
-            })?;
-            Ok::<(), PyErr>(())
-        })?;
-        Ok(py_bytes.into())
+        match self.inner.read_file(file_id) {
+            Ok(data) => {
+                let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
+                Ok(py_bytes.into())
+            }
+            Err(e) => {
+                Err(PyKeyError::new_err(format!("File '{}' not found or failed to read: {}", file_id, e)))
+            }
+        }
     }
 
     pub fn read_file_holographic(&self, py: Python<'_>, file_id: &str, ratio: f32) -> PyResult<PyObject> {
@@ -579,9 +577,22 @@ impl VectorIndex {
         self.inner.insert(file_id, vector);
     }
 
+    /// Get the vector for a given file_id.
+    pub fn get_vector(&self, file_id: &str) -> Option<Vec<f32>> {
+        self.inner.get_vector(file_id).cloned()
+    }
+
     /// Search for top_k nearest neighbors by cosine similarity.
     pub fn search(&self, query: Vec<f32>, top_k: usize) -> Vec<(String, f32)> {
         self.inner.search(&query, top_k)
+            .into_iter()
+            .map(|r| (r.file_id, r.score))
+            .collect()
+    }
+
+    /// Search for top_k nearest neighbors using Poincaré distance.
+    pub fn search_poincare(&self, query: Vec<f32>, top_k: usize) -> Vec<(String, f32)> {
+        self.inner.search_poincare(&query, top_k)
             .into_iter()
             .map(|r| (r.file_id, r.score))
             .collect()
