@@ -44,7 +44,7 @@ def load_nra_as_hf(
         >>> from nra_datasets.hf_adapter import load_nra_as_hf
         >>> hf_dataset = load_nra_as_hf("/path/to/archive.nra", streaming=True)
         >>> print(next(iter(hf_dataset)))
-        {'file_id': 'image_0.png', 'data': b'...'}
+        {'file_id': 'image_0.png', 'bytes': b'...'}
     """
     try:
         import datasets
@@ -77,18 +77,29 @@ def load_nra_as_hf(
     else:
         raise TypeError(f"Unsupported source type for NRA HF loading: {type(source)}")
 
-    # 2. Helper generator function for HF from_generator
+    # 2. Set default binary features schema if none provided
+    if features is None:
+        features = datasets.Features({
+            "file_id": datasets.Value("string"),
+            "bytes": datasets.Value("binary"),
+            "data": datasets.Value("binary")
+        })
+
+    # 3. Helper generator function for HF from_generator
     def gen_func() -> Generator[Dict[str, Any], None, None]:
         if isinstance(nra_dataset, NRAIterableDataset):
             for file_id, data in nra_dataset:
-                yield {"file_id": file_id, "data": data}
+                # convert torch tensors to bytes if return_tensors is True
+                val = data.numpy().tobytes() if hasattr(data, "numpy") else bytes(data)
+                yield {"file_id": file_id, "bytes": val, "data": val}
         else:
             # Map-style datasets
             for i in range(len(nra_dataset)):
                 file_id, data = nra_dataset[i]
-                yield {"file_id": file_id, "data": data}
+                val = data.numpy().tobytes() if hasattr(data, "numpy") else bytes(data)
+                yield {"file_id": file_id, "bytes": val, "data": val}
 
-    # 3. Create Hugging Face Dataset via from_generator
+    # 4. Create Hugging Face Dataset via from_generator
     if streaming or isinstance(nra_dataset, NRAIterableDataset):
         return datasets.IterableDataset.from_generator(
             gen_func,

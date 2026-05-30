@@ -46,11 +46,9 @@ def test_hf_loader():
                 assert len(item["bytes"]) > 0, "Empty bytes"
             
             print(f"✅ HF Loader test passed: {len(items)} items loaded")
-            sys.exit(0)
             
         except ImportError as e:
             print(f"⚠️  Skipped HF test (missing dependency): {e}")
-            sys.exit(0) # Graceful skip
 
 if __name__ == "__main__":
     test_hf_loader()

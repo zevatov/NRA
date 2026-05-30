@@ -38,15 +38,11 @@ def load(archive_path, split="train", streaming=False):
         for item in ds:
             print(item["file_id"], len(item["bytes"]))
     """
-    import datasets
-    import os
+    from .hf_adapter import load_nra_as_hf
     
-    script_path = os.path.join(os.path.dirname(__file__), "nra_loader.py")
-    
-    return datasets.load_dataset(
-        script_path,
-        data_files=archive_path,
-        split=split,
+    # HF load_dataset returns an IterableDataset or Dataset directly via load_nra_as_hf
+    return load_nra_as_hf(
+        source=archive_path,
         streaming=streaming,
     )
 
