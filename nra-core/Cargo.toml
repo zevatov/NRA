@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 fuse = ["dep:fuser"]
+gds = []
 
 [dependencies]
 zstd.workspace = true

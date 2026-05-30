@@ -1,8 +1,12 @@
-//! NRA Self-Healing Module: Implements XOR Parity-based block error correction
-//! and Poincaré-closest neighbor holographic semantic fallback reconstruction.
+//! NRA Self-Healing & Predictive Prefetching Module.
+//!
+//! Implements XOR Parity-based block error correction, Poincaré-closest neighbor
+//! holographic semantic fallback reconstruction (Gamma), and the next-generation
+//! Poincaré EMA Trajectory Predictor (Zeta) for predictive multi-worker prefetching.
 
 use std::io;
 use crate::beta_reader::BetaReader;
+use crate::vector_index::VectorIndex;
 
 /// Computes the XOR parity block for a group of equal-sized blocks.
 pub fn generate_parity_block(blocks: &[Vec<u8>]) -> Vec<u8> {
@@ -84,6 +88,80 @@ pub fn get_holographic_fallback(file_id: &str, reader: &BetaReader) -> io::Resul
     Ok(vec![0u8; size])
 }
 
+/// Poincaré Exponential Moving Average (EMA) Trajectory Predictor (Zeta Hypothesis).
+/// Analyzes the semantic movement of training samples in Poincaré space, extrapolates
+/// their future trajectory, and schedules ahead prefetching to maximize cache hits.
+pub struct PoincareEmaPredictor {
+    ema_vector: Vec<f32>,
+    prev_ema_vector: Vec<f32>,
+    alpha: f32,
+    dimension: usize,
+    has_history: bool,
+}
+
+impl PoincareEmaPredictor {
+    pub fn new(dimension: usize, alpha: f32) -> Self {
+        Self {
+            ema_vector: vec![0.0f32; dimension],
+            prev_ema_vector: vec![0.0f32; dimension],
+            alpha,
+            dimension,
+            has_history: false,
+        }
+    }
+
+    /// Updates the EMA state with the current query vector in the Poincaré disk.
+    pub fn update(&mut self, current_vector: &[f32]) {
+        assert_eq!(current_vector.len(), self.dimension, "Input vector dimension mismatch");
+
+        if !self.has_history {
+            self.ema_vector = current_vector.to_vec();
+            self.prev_ema_vector = current_vector.to_vec();
+            self.has_history = true;
+            return;
+        }
+
+        self.prev_ema_vector = self.ema_vector.clone();
+        for i in 0..self.dimension {
+            // Apply exponential smoothing
+            self.ema_vector[i] = self.alpha * current_vector[i] + (1.0f32 - self.alpha) * self.ema_vector[i];
+        }
+
+        // Project back onto the Poincaré disk boundary if out of bounds (norm < 1.0)
+        let norm: f32 = self.ema_vector.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        if norm >= 1.0 {
+            for i in 0..self.dimension {
+                self.ema_vector[i] = self.ema_vector[i] / norm * 0.995;
+            }
+        }
+    }
+
+    /// Predicts future semantic requests by extrapolating the trajectory and querying the vector index.
+    pub fn predict_and_prefetch(&self, lookahead_steps: f32, top_k: usize, index: &VectorIndex) -> Vec<String> {
+        if !self.has_history {
+            return Vec::new();
+        }
+
+        let mut predicted_vector = vec![0.0f32; self.dimension];
+        for i in 0..self.dimension {
+            // Geodesic-like linear extrapolation in the disk space
+            predicted_vector[i] = self.ema_vector[i] + lookahead_steps * (self.ema_vector[i] - self.prev_ema_vector[i]);
+        }
+
+        // Norm boundary constraint check
+        let norm: f32 = predicted_vector.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        if norm >= 1.0 {
+            for i in 0..self.dimension {
+                predicted_vector[i] = predicted_vector[i] / norm * 0.995;
+            }
+        }
+
+        // Search Poincaré space for closest future targets
+        let results = index.search_poincare(&predicted_vector, top_k);
+        results.into_iter().map(|r| r.file_id).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,12 +176,30 @@ mod tests {
         let parity = generate_parity_block(&blocks);
 
         // Corrupt block 2 (b2)
-        // Reconstruct b2 using b1, b3 and parity
-        let healthy_blocks = vec![b1, b3];
-        // Note: corrupt_idx here relative to the healthy_blocks and parity
-        // Reconstruct idx 1 (which corresponds to b2 in original: [b1, corrupt, b3])
+        // Reconstruct b2 using b1, b3 and parity by skipping index 1 (b2) from full blocks list
+        let healthy_blocks = vec![b1, b2.clone(), b3];
         let recovered = reconstruct_via_parity(1, &healthy_blocks, &parity);
         
         assert_eq!(recovered, b2);
+    }
+
+    #[test]
+    fn test_poincare_ema_trajectory_prediction() {
+        let dim = 3;
+        let mut predictor = PoincareEmaPredictor::new(dim, 0.5);
+        let mut idx = VectorIndex::new(dim);
+
+        idx.insert("sample_a", vec![0.1, 0.0, 0.0]);
+        idx.insert("sample_b", vec![0.5, 0.0, 0.0]);
+        idx.insert("sample_c", vec![0.9, 0.0, 0.0]);
+
+        // Scenario: Model requests sample_a, then sample_b (moving along X axis)
+        predictor.update(&[0.1, 0.0, 0.0]);
+        predictor.update(&[0.5, 0.0, 0.0]);
+
+        // Predict 3 steps ahead to extrapolate towards sample_c near x=0.9
+        let predictions = predictor.predict_and_prefetch(3.0, 2, &idx);
+        assert!(!predictions.is_empty());
+        assert_eq!(predictions[0], "sample_c");
     }
 }

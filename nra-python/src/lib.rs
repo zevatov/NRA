@@ -616,6 +616,87 @@ impl VectorIndex {
     }
 }
 
+#[pyclass]
+pub struct GpuDirectBuffer {
+    inner: nra_core::gpu_direct::GpuDirectBuffer,
+}
+
+#[pymethods]
+impl GpuDirectBuffer {
+    #[new]
+    pub fn new(size: usize, device_id: i32) -> PyResult<Self> {
+        let buf = nra_core::gpu_direct::GpuDirectBuffer::allocate(size, device_id)
+            .map_err(|e| PyIOError::new_err(format!("Failed to allocate GpuDirectBuffer: {}", e)))?;
+        Ok(Self { inner: buf })
+    }
+
+    pub fn stream_direct(&mut self, mmap_data: &[u8], offset: usize, len: usize) -> PyResult<()> {
+        self.inner.stream_direct(mmap_data, offset, len)
+            .map_err(|e| PyIOError::new_err(format!("GDS stream failure: {}", e)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_gpu_mapped(&self) -> bool {
+        self.inner.is_gpu_mapped()
+    }
+}
+
+#[pyclass]
+pub struct PoincareCompressor {
+    inner: nra_core::poincare_compress::PoincareCompressor,
+}
+
+#[pymethods]
+impl PoincareCompressor {
+    #[new]
+    pub fn new(dimension: usize) -> Self {
+        Self {
+            inner: nra_core::poincare_compress::PoincareCompressor::new(dimension),
+        }
+    }
+
+    pub fn compute_barycenter(&self, vectors: Vec<Vec<f32>>) -> PyResult<Vec<f32>> {
+        self.inner.compute_barycenter(&vectors)
+            .map_err(|e| PyIOError::new_err(format!("Barycenter error: {}", e)))
+    }
+
+    pub fn compress_deltas(&self, vectors: Vec<Vec<f32>>, barycenter: Vec<f32>) -> PyResult<Vec<Vec<f32>>> {
+        self.inner.compress_deltas(&vectors, &barycenter)
+            .map_err(|e| PyIOError::new_err(format!("Compression error: {}", e)))
+    }
+
+    pub fn decompress_deltas(&self, deltas: Vec<Vec<f32>>, barycenter: Vec<f32>) -> PyResult<Vec<Vec<f32>>> {
+        self.inner.decompress_deltas(&deltas, &barycenter)
+            .map_err(|e| PyIOError::new_err(format!("Decompression error: {}", e)))
+    }
+}
+
+#[pyclass]
+pub struct PoincareEmaPredictor {
+    inner: nra_core::self_healing::PoincareEmaPredictor,
+}
+
+#[pymethods]
+impl PoincareEmaPredictor {
+    #[new]
+    pub fn new(dimension: usize, alpha: f32) -> Self {
+        Self {
+            inner: nra_core::self_healing::PoincareEmaPredictor::new(dimension, alpha),
+        }
+    }
+
+    pub fn update(&mut self, current_vector: Vec<f32>) {
+        self.inner.update(&current_vector);
+    }
+
+    pub fn predict_and_prefetch(&self, lookahead_steps: f32, top_k: usize, index: &VectorIndex) -> Vec<String> {
+        self.inner.predict_and_prefetch(lookahead_steps, top_k, &index.inner)
+    }
+}
+
 /// A Python module implemented in Rust.
 #[pymodule]
 fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -625,5 +706,9 @@ fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DeterministicSampler>()?;
     m.add_class::<DataLoaderCheckpoint>()?;
     m.add_class::<VectorIndex>()?;
+    m.add_class::<GpuDirectBuffer>()?;
+    m.add_class::<PoincareCompressor>()?;
+    m.add_class::<PoincareEmaPredictor>()?;
     Ok(())
 }
+
