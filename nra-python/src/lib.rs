@@ -115,7 +115,12 @@ impl BetaArchive {
     }
 
     pub fn read_file(&self, py: Python<'_>, file_id: &str) -> PyResult<PyObject> {
-        match self.inner.read_file(file_id) {
+        let file_id_str = file_id.to_string();
+        let inner = self.inner.clone();
+        let result = py.allow_threads(move || {
+            inner.read_file(&file_id_str)
+        });
+        match result {
             Ok(data) => {
                 let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
                 Ok(py_bytes.into())
@@ -136,12 +141,17 @@ impl BetaArchive {
 
         let holographic_size = ((full_size as f32 * ratio) as usize).max(1);
 
-        let py_bytes = pyo3::types::PyBytes::new_bound_with(py, holographic_size, |buf| {
-            self.inner.read_file_into(file_id, buf).map_err(|e| {
-                PyErr::new::<PyIOError, _>(format!("Failed to read holographic file: {}", e))
-            })?;
-            Ok::<(), PyErr>(())
+        let file_id_str = file_id.to_string();
+        let inner = self.inner.clone();
+
+        let data = py.allow_threads(move || {
+            let mut buf = vec![0u8; holographic_size];
+            inner.read_file_into(&file_id_str, &mut buf).map(|_| buf)
+        }).map_err(|e| {
+            PyErr::new::<PyIOError, _>(format!("Failed to read holographic file: {}", e))
         })?;
+
+        let py_bytes = pyo3::types::PyBytes::new_bound(py, &data);
         Ok(py_bytes.into())
     }
 
