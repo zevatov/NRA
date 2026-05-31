@@ -8,6 +8,7 @@ deduplicated NRA archives.
 
 import os
 import math
+import random
 import logging
 from typing import Callable, Optional, Union, Dict, Any, Tuple
 
@@ -271,13 +272,26 @@ class NRACloudDataset(Dataset):
         # 2. Fetch target file (may hit cache or perform HTTP Range request)
         ratio = self._active_ratio
         t0 = time.perf_counter()
-        try:
-            if ratio < 1.0:
-                raw_bytes = archive.read_file_holographic(file_id, ratio)
-            else:
-                raw_bytes = archive.read_file(file_id)
-        except Exception as e:
-            raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx}: {e}")
+        max_retries = 5
+        base_delay = 0.1
+        raw_bytes = None
+        for retry in range(max_retries):
+            try:
+                if ratio < 1.0:
+                    raw_bytes = archive.read_file_holographic(file_id, ratio)
+                else:
+                    raw_bytes = archive.read_file(file_id)
+                break  # Success!
+            except Exception as e:
+                err_msg = str(e)
+                if "429" in err_msg or "Too Many Requests" in err_msg:
+                    if retry == max_retries - 1:
+                        raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx} after {max_retries} retries: {e}")
+                    delay = base_delay * (2 ** retry) + random.uniform(0.05, 0.15)
+                    print(f"⚠️ [HTTP 429 Rate Limited] Retrying in {delay:.2f}s... File: {file_id}")
+                    time.sleep(delay)
+                else:
+                    raise KeyError(f"Failed to read cloud file '{file_id}' at index {idx}: {e}")
         dt = time.perf_counter() - t0
         self._update_latency_and_get_ratio(dt)
 
@@ -486,13 +500,31 @@ class NRAIterableDataset(IterableDataset):
                 
                 ratio = self._active_ratio
                 t0 = time.perf_counter()
-                try:
-                    if ratio < 1.0:
-                        raw_bytes = archive.read_file_holographic(file_id, ratio)
-                    else:
-                        raw_bytes = archive.read_file(file_id)
-                except Exception as e:
-                    logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
+                max_retries = 5
+                base_delay = 0.1
+                raw_bytes = None
+                success = False
+                for retry in range(max_retries):
+                    try:
+                        if ratio < 1.0:
+                            raw_bytes = archive.read_file_holographic(file_id, ratio)
+                        else:
+                            raw_bytes = archive.read_file(file_id)
+                        success = True
+                        break  # Success!
+                    except Exception as e:
+                        err_msg = str(e)
+                        if "429" in err_msg or "Too Many Requests" in err_msg:
+                            if retry == max_retries - 1:
+                                logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' after {max_retries} retries: {e}")
+                                break
+                            delay = base_delay * (2 ** retry) + random.uniform(0.05, 0.15)
+                            print(f"⚠️ [HTTP 429 Rate Limited] Retrying in {delay:.2f}s... File: {file_id}")
+                            time.sleep(delay)
+                        else:
+                            logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
+                            break
+                if not success:
                     continue
                 dt = time.perf_counter() - t0
                 self._update_latency_and_get_ratio(dt)

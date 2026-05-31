@@ -205,6 +205,24 @@ enum Commands {
     },
 }
 
+fn collect_files_recursive(base_dir: &Path, current_dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    if current_dir.is_dir() {
+        for entry in fs::read_dir(current_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files_recursive(base_dir, &path, files)?;
+            } else if path.is_file() {
+                if let Ok(rel_path) = path.strip_prefix(base_dir) {
+                    let file_id = rel_path.to_string_lossy().to_string();
+                    files.push((file_id, path));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pack_dir(input: &Path, output: &Path, name: &str, optimize_for: &str) -> Result<()> {
     if !input.is_dir() {
         anyhow::bail!("Input must be a directory");
@@ -225,16 +243,14 @@ fn pack_dir(input: &Path, output: &Path, name: &str, optimize_for: &str) -> Resu
     writer.set_mode(mode);
     writer.set_name(name);
 
+    let mut files = Vec::new();
+    collect_files_recursive(input, input, &mut files)?;
+
     let mut count = 0;
-    for entry in fs::read_dir(input)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() {
-            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
-            let data = fs::read(&path)?;
-            writer.add_file(&file_name, &data)?;
-            count += 1;
-        }
+    for (file_id, path) in files {
+        let data = fs::read(&path)?;
+        writer.add_file(&file_id, &data)?;
+        count += 1;
     }
 
     if count == 0 {
@@ -249,6 +265,7 @@ fn pack_dir(input: &Path, output: &Path, name: &str, optimize_for: &str) -> Resu
     );
     Ok(())
 }
+
 
 fn unpack_archive(input: &Path, output: &Path) -> Result<()> {
     println!("📦 Unpacking archive: {}", input.display());
@@ -335,16 +352,10 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
     }
 
     let mut count = 0;
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(input)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() {
-            paths.push(path);
-        }
-    }
+    let mut files = Vec::new();
+    collect_files_recursive(input, input, &mut files)?;
 
-    if paths.is_empty() {
+    if files.is_empty() {
         anyhow::bail!("❌ Cannot pack archive: input directory contains 0 files. Aborting to prevent empty archives.");
     }
 
@@ -354,38 +365,36 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
         let embeddings_dict: std::collections::HashMap<String, Vec<f32>> = serde_json::from_str(&content)
             .context("Failed to parse embeddings JSON. Expected a dictionary mapping file IDs to float vectors.")?;
         
-        let file_ids: Vec<String> = paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let file_ids: Vec<String> = files.iter().map(|(fid, _)| fid.clone()).collect();
         let sorted_file_ids = nra_core::lensing::sort_by_lensing(&file_ids, &embeddings_dict, 16);
         
         let mut path_map = std::collections::HashMap::new();
-        for p in &paths {
-            let fid = p.file_name().unwrap().to_string_lossy().to_string();
-            path_map.insert(fid, p.clone());
+        for (fid, path) in &files {
+            path_map.insert(fid.clone(), path.clone());
         }
         
-        let mut sorted_paths = Vec::new();
+        let mut sorted_files = Vec::new();
         for fid in sorted_file_ids {
             if let Some(p) = path_map.get(&fid) {
-                sorted_paths.push(p.clone());
+                sorted_files.push((fid.clone(), p.clone()));
             }
         }
-        paths = sorted_paths;
+        files = sorted_files;
         println!("🔮 Gravitational Lensing sorting completed. Semantic layout preserved.");
     }
 
     use rayon::prelude::*;
 
     // Process in batches of 1000 to prevent OOM on massive datasets
-    for chunk in paths.chunks(1000) {
+    for chunk in files.chunks(1000) {
         let results: Vec<_> = chunk
             .par_iter()
-            .map(|path| {
-                let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+            .map(|(file_id, path)| {
                 let data = fs::read(path).unwrap_or_default();
                 if raw_mode {
-                    nra_core::dedup::chunk_data_raw(&file_name, &data)
+                    nra_core::dedup::chunk_data_raw(file_id, &data)
                 } else {
-                    nra_core::dedup::chunk_data(&file_name, &data)
+                    nra_core::dedup::chunk_data(file_id, &data)
                 }
             })
             .collect();
@@ -411,6 +420,7 @@ fn pack_beta(input: &Path, output: &Path, name: &str, encrypt: bool, codec_str: 
     );
     Ok(())
 }
+
 
 fn stream_beta(url: &str, file_id: &str, output: Option<PathBuf>) -> Result<()> {
     println!("☁️  Streaming file '{}' from: {}", file_id, url);
@@ -636,6 +646,7 @@ fn append_archive(input: &Path, archive: &Path, encrypt: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "fuse")]
 fn mount_archive(input: &Path, mountpoint: &Path) -> Result<()> {
     use nra_core::beta_reader::BetaReader;
     use nra_core::fuse::NraFuse;
@@ -667,6 +678,12 @@ fn mount_archive(input: &Path, mountpoint: &Path) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(not(feature = "fuse"))]
+fn mount_archive(_input: &Path, _mountpoint: &Path) -> Result<()> {
+    anyhow::bail!("❌ FUSE mounting support was compiled out. Rebuild nra-cli with --features=fuse to enable it.");
+}
+
 
 fn push_directory(input: &Path, url: &str) -> Result<()> {
     if !input.is_dir() {
