@@ -15,7 +15,14 @@ from typing import Callable, Optional, Union, Dict, Any, Tuple
 import torch
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
-import nra
+try:
+    import nra
+    HAS_RUST = True
+except ImportError:
+    HAS_RUST = False
+    from .pure_python_reader import mock_nra_module
+    mock_nra_module()
+    import nra
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +31,10 @@ def _safe_bytes(data: Any) -> bytes:
         return data
     if hasattr(data, "tobytes"):
         return data.tobytes()
+    try:
+        return memoryview(data).tobytes()
+    except Exception:
+        pass
     return bytes(data)
 
 class NRAMapDataset(Dataset):
@@ -59,6 +70,7 @@ class NRAMapDataset(Dataset):
                             to enable PyTorch Shared Memory IPC across workers.
             holographic_ratio: If provided (0.0 < ratio <= 1.0), reads only a partial holographic slice of the file.
         """
+        import sys
         self.archive_path = os.path.abspath(archive_path)
         if not os.path.exists(self.archive_path):
             raise FileNotFoundError(f"NRA archive not found: {self.archive_path}")
@@ -68,12 +80,34 @@ class NRAMapDataset(Dataset):
         self.holographic_ratio = holographic_ratio
         self.adaptive_relativistic_balance = adaptive_relativistic_balance
         self._ema_latency = None
+        self.hardware_layer = self._detect_hardware_layer()
+        logger.info(f"NRA Hardware-Aware Cascade: Selected layer -> {self.hardware_layer}")
         self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
         
         # Read the file list in the main process to establish dataset size
         temp_archive = nra.BetaArchive(self.archive_path)
         self.file_ids = temp_archive.file_ids()
         self._archive = None  # Process-local cache
+
+    def _detect_hardware_layer(self) -> str:
+        import sys
+        if not HAS_RUST:
+            return "pure_python"
+        if torch.cuda.is_available() and sys.platform.startswith("linux"):
+            try:
+                test_buf = nra.GpuDirectBuffer(4096, 0)
+                if test_buf.is_gpu_mapped():
+                    return "gds"
+            except Exception:
+                pass
+        if sys.platform == "darwin":
+            try:
+                test_buf = nra.GpuDirectBuffer(4096, 0)
+                if not test_buf.is_gpu_mapped():
+                    return "uma"
+            except Exception:
+                pass
+        return "shm_ipc"
 
     def _get_archive(self) -> nra.BetaArchive:
         """Process-safe archive accessor (lazy initialization)."""
@@ -440,6 +474,9 @@ class NRAIterableDataset(IterableDataset):
         self.file_ids = temp_archive.file_ids()
         self._archive = None
         self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
+        import sys
+        self.hardware_layer = self._detect_hardware_layer()
+        logger.info(f"NRA Hardware-Aware Cascade (Iterable): Selected layer -> {self.hardware_layer}")
 
     def set_epoch(self, epoch: int):
         """
@@ -447,6 +484,26 @@ class NRAIterableDataset(IterableDataset):
         to ensure different deterministic shuffling permutations.
         """
         self.epoch = epoch
+
+    def _detect_hardware_layer(self) -> str:
+        import sys
+        if not HAS_RUST:
+            return "pure_python"
+        if torch.cuda.is_available() and sys.platform.startswith("linux"):
+            try:
+                test_buf = nra.GpuDirectBuffer(4096, 0)
+                if test_buf.is_gpu_mapped():
+                    return "gds"
+            except Exception:
+                pass
+        if sys.platform == "darwin":
+            try:
+                test_buf = nra.GpuDirectBuffer(4096, 0)
+                if not test_buf.is_gpu_mapped():
+                    return "uma"
+            except Exception:
+                pass
+        return "shm_ipc"
 
     def _get_archive(self) -> Union[nra.BetaArchive, nra.CloudArchive]:
         """Lazy worker-safe initialization."""

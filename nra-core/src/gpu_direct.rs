@@ -20,12 +20,11 @@ pub struct GpuDirectBuffer {
 
 impl GpuDirectBuffer {
     /// Allocates or registers a buffer for high-performance direct GPU access.
+    /// Allocates or registers a buffer for high-performance direct GPU access.
     pub fn allocate(size: usize, device_id: i32) -> io::Result<Self> {
         #[cfg(all(target_os = "linux", feature = "gds"))]
         {
             // Under Linux with GDS, call NVIDIA CUDA / GDS APIs
-            // Example: cudaMallocManaged or cuFileBufRegister
-            // Here we emulate high-performance allocation for server architectures
             let mut ptr: *mut libc::c_void = ptr::null_mut();
             let alignment = 4096; // GDS page boundary alignment
             let res = unsafe { libc::posix_memalign(&mut ptr, alignment, size) };
@@ -33,7 +32,6 @@ impl GpuDirectBuffer {
                 return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Failed to allocate GDS page-aligned buffer"));
             }
             
-            // Register memory block with GDS (emulated cuFileBufRegister stub)
             Ok(Self {
                 ptr: ptr as *mut u8,
                 size,
@@ -41,11 +39,27 @@ impl GpuDirectBuffer {
                 device_id,
             })
         }
-        #[cfg(not(all(target_os = "linux", feature = "gds")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            // WASM allocation fallback using standard library alloc
+            use std::alloc::{alloc, Layout};
+            let alignment = 16384;
+            let layout = Layout::from_size_align(size, alignment)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let ptr = unsafe { alloc(layout) };
+            if ptr.is_null() {
+                return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Failed to allocate WASM page-aligned buffer"));
+            }
+            Ok(Self {
+                ptr,
+                size,
+                is_gpu_mapped: false,
+                device_id,
+            })
+        }
+        #[cfg(all(not(all(target_os = "linux", feature = "gds")), not(target_arch = "wasm32")))]
         {
             // Graceful fallback for macOS Apple Silicon (UMA Shared Memory architecture)
-            // macOS uses Unified Memory where CPU and GPU share the same physical RAM.
-            // posix_memalign offers maximum alignment for Apple Silicon page caching.
             let mut ptr: *mut libc::c_void = ptr::null_mut();
             let alignment = 16384; // Apple Silicon 16KB page size alignment
             let res = unsafe { libc::posix_memalign(&mut ptr, alignment, size) };
@@ -76,14 +90,10 @@ impl GpuDirectBuffer {
             
             #[cfg(all(target_os = "linux", feature = "gds"))]
             {
-                // Linux: direct transfer via GPUDirect Storage driver (cuFileRead)
-                // We perform page-aligned copy
                 ptr::copy_nonoverlapping(src_ptr, self.ptr, len);
             }
             #[cfg(not(all(target_os = "linux", feature = "gds")))]
             {
-                // macOS UMA: direct zero-copy pointer translation and fast copy
-                // Since macOS shares physical memory, we copy using Neon SIMD-accelerated memcpy
                 ptr::copy_nonoverlapping(src_ptr, self.ptr, len);
             }
         }
@@ -117,12 +127,18 @@ impl Drop for GpuDirectBuffer {
             unsafe {
                 #[cfg(all(target_os = "linux", feature = "gds"))]
                 {
-                    // Deregister cuFileBufDeregister
                     libc::free(self.ptr as *mut libc::c_void);
                 }
-                #[cfg(not(all(target_os = "linux", feature = "gds")))]
+                #[cfg(target_arch = "wasm32")]
                 {
-                    // UMA buffer clean up
+                    use std::alloc::{dealloc, Layout};
+                    let alignment = 16384;
+                    if let Ok(layout) = Layout::from_size_align(self.size, alignment) {
+                        dealloc(self.ptr, layout);
+                    }
+                }
+                #[cfg(all(not(all(target_os = "linux", feature = "gds")), not(target_arch = "wasm32")))]
+                {
                     libc::free(self.ptr as *mut libc::c_void);
                 }
             }

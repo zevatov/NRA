@@ -773,6 +773,24 @@ impl GpuDirectBuffer {
     pub fn is_gpu_mapped(&self) -> bool {
         self.inner.is_gpu_mapped()
     }
+
+    unsafe fn __getbuffer__(
+        slf: PyRef<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::os::raw::c_int,
+    ) -> PyResult<()> {
+        let ptr = slf.inner.as_ptr() as *mut std::os::raw::c_void;
+        let size = slf.inner.len() as pyo3::ffi::Py_ssize_t;
+        let readonly = 0;
+        let res = pyo3::ffi::PyBuffer_FillInfo(view, slf.as_ptr(), ptr, size, readonly, flags);
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(pyo3::exceptions::PyBufferError::new_err("Buffer fill failed"))
+        }
+    }
+
+    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {}
 }
 
 #[pyclass]
