@@ -51,7 +51,7 @@ class NRADistributedSampler(Sampler):
             seed: Base seed for the random permutation.
             drop_last: If True, drops tail samples to make dataset perfectly divisible by replicas.
         """
-        super().__init__(dataset)
+        super().__init__()
         
         # 1. Resolve replicas & rank via torch.distributed
         if num_replicas is None:

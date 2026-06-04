@@ -296,6 +296,30 @@ class TestPyTorchDatasets(unittest.TestCase):
         self.assertEqual(total_read, self.num_files)
         print("[TEST] test_nra_map_dataset_dataloader_workers passed!")
 
+    def test_zero_copy_buffer(self):
+        """Test the new NraBuffer and zero-copy read_file_by_index_buffer paths."""
+        print("\n[TEST] Starting test_zero_copy_buffer...")
+        dataset = NRAMapDataset(self.nra_path, return_tensors=True)
+        
+        # Verify the returned data is a torch.Tensor
+        file_id, tensor = dataset[0]
+        self.assertIsInstance(tensor, torch.Tensor)
+        self.assertEqual(tensor.dtype, torch.uint8)
+        
+        # Check content match
+        expected_bytes = self.file_content[file_id]
+        self.assertEqual(bytes(tensor.tolist()), expected_bytes)
+        
+        # Directly test BetaArchive.read_file_by_index_buffer
+        archive = nra.BetaArchive(self.nra_path)
+        buffer = archive.read_file_by_index_buffer(0)
+        self.assertIsNotNone(buffer)
+        
+        # Wrapping via torch.frombuffer
+        t = torch.frombuffer(buffer, dtype=torch.uint8)
+        self.assertEqual(len(t), len(self.file_content[dataset.file_ids[0]]))
+        print("[TEST] test_zero_copy_buffer passed!")
+
     def test_nra_curriculum_sorting(self):
         """Test curriculum-aware sorting and physical block mapping."""
         print("\n[TEST] Starting test_nra_curriculum_sorting...")

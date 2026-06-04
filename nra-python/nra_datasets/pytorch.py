@@ -88,12 +88,18 @@ class NRAMapDataset(Dataset):
             ema = 0.9 * ema + 0.1 * dt
         self._ema_latency = ema
 
-        active_ratio = self._active_ratio
-        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
-            active_ratio = max(0.25, active_ratio - 0.1)
-        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+        # Relativistic Latency Compensation (Lorentz Dilation Factor)
+        target_latency = 0.02  # 20ms baseline target
+        if ema <= target_latency:
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = min(max_ratio, active_ratio + 0.05)
+            active_ratio = max_ratio
+        else:
+            # Lorentz dilation factor gamma grows as latency approaches max limit (200ms)
+            max_limit = 0.20
+            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+            gamma = 1.0 / math.sqrt(1.0 - v * v)
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
             
         self._active_ratio = active_ratio
         return active_ratio
@@ -113,6 +119,15 @@ class NRAMapDataset(Dataset):
         file_id = self.file_ids[idx]
         
         ratio = self._active_ratio
+        
+        if self.return_tensors and self.transform is None and ratio >= 1.0:
+            try:
+                raw_buffer = archive.read_file_by_index_buffer(idx)
+                data = torch.frombuffer(raw_buffer, dtype=torch.uint8)
+                return file_id, data
+            except Exception as e:
+                logger.warning(f"Zero-copy read failed for {file_id}: {e}. Falling back to copy path.")
+
         t0 = time.perf_counter()
         try:
             if ratio < 1.0:
@@ -237,12 +252,17 @@ class NRACloudDataset(Dataset):
             ema = 0.9 * ema + 0.1 * dt
         self._ema_latency = ema
 
-        active_ratio = self._active_ratio
-        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
-            active_ratio = max(0.25, active_ratio - 0.1)
-        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+        # Relativistic Latency Compensation (Lorentz Dilation Factor)
+        target_latency = 0.02  # 20ms baseline target
+        if ema <= target_latency:
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = min(max_ratio, active_ratio + 0.05)
+            active_ratio = max_ratio
+        else:
+            max_limit = 0.20
+            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+            gamma = 1.0 / math.sqrt(1.0 - v * v)
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
             
         self._active_ratio = active_ratio
         return active_ratio
@@ -441,12 +461,17 @@ class NRAIterableDataset(IterableDataset):
             ema = 0.9 * ema + 0.1 * dt
         self._ema_latency = ema
 
-        active_ratio = self._active_ratio
-        if ema > 0.05:  # Latency threshold > 50ms: reduce resolution
-            active_ratio = max(0.25, active_ratio - 0.1)
-        elif ema < 0.02:  # Safe latency < 20ms: smoothly restore resolution
+        # Relativistic Latency Compensation (Lorentz Dilation Factor)
+        target_latency = 0.02  # 20ms baseline target
+        if ema <= target_latency:
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = min(max_ratio, active_ratio + 0.05)
+            active_ratio = max_ratio
+        else:
+            max_limit = 0.20
+            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+            gamma = 1.0 / math.sqrt(1.0 - v * v)
+            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
             
         self._active_ratio = active_ratio
         return active_ratio
@@ -499,6 +524,16 @@ class NRAIterableDataset(IterableDataset):
                 file_id = self.file_ids[idx]
                 
                 ratio = self._active_ratio
+                
+                if self.return_tensors and self.transform is None and ratio >= 1.0 and not self.is_cloud:
+                    try:
+                        raw_buffer = archive.read_file_by_index_buffer(idx)
+                        data = torch.frombuffer(raw_buffer, dtype=torch.uint8)
+                        yield file_id, data
+                        continue
+                    except Exception as e:
+                        pass
+
                 t0 = time.perf_counter()
                 max_retries = 5
                 base_delay = 0.1

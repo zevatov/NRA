@@ -2,13 +2,36 @@
 HuggingFace and PyTorch Datasets integration for Neural Ready Archive (NRA).
 """
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
+
+import warnings
+import sys
+
+try:
+    import nra
+except ImportError:
+    # Trigger warning about slow Pure-Python fallback
+    warnings.warn(
+        "\n"
+        "⚠️ NRA Warning: Compiled Rust extension 'nra' was not found.\n"
+        "Activated slow Pure-Python fallback reader (throughput will be reduced).\n"
+        "To unlock peak performance (up to 130,000+ FPS), please install the compiled binary:\n"
+        "  pip install nra-datasets --prefer-binary\n"
+        "Or build it locally from the source repository:\n"
+        "  cd nra-python && pip install -e .\n",
+        UserWarning,
+        stacklevel=2
+    )
+    from .pure_python_reader import mock_nra_module
+    mock_nra_module()
 
 from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 from .curriculum import NRACurriculumSorter
 from .lensing import GravitationalLensingSorter, sort_manifest_lensing_json
 from .pytorch_ddp import NRADistributedSampler
 from .hf_adapter import load_nra_as_hf, NRAHFAdapter
+from .jit_converter import AutoDataset
+
 
 def start_mcp_server():
     """Start the NRA MCP (Model Context Protocol) Server on stdio."""

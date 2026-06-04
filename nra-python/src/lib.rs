@@ -5,6 +5,35 @@ use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
 use std::sync::{Arc, Mutex};
 
+#[pyclass]
+pub struct NraBuffer {
+    data: Arc<Vec<u8>>,
+    offset: usize,
+    len: usize,
+}
+
+#[pymethods]
+impl NraBuffer {
+    unsafe fn __getbuffer__(
+        slf: PyRef<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::os::raw::c_int,
+    ) -> PyResult<()> {
+        let bytes = &slf.data[slf.offset..slf.offset + slf.len];
+        let ptr = bytes.as_ptr() as *mut std::os::raw::c_void;
+        let size = bytes.len() as pyo3::ffi::Py_ssize_t;
+        let readonly = 1;
+        let res = pyo3::ffi::PyBuffer_FillInfo(view, slf.as_ptr(), ptr, size, readonly, flags);
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(pyo3::exceptions::PyBufferError::new_err("Buffer fill failed"))
+        }
+    }
+
+    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {}
+}
+
 /// Neural Ready Archive (NRA) Python Bindings.
 /// Allows zero-copy (or low-copy) access to datasets straight from the archive.
 #[pyclass]
@@ -127,6 +156,95 @@ impl BetaArchive {
             }
             Err(e) => {
                 Err(PyKeyError::new_err(format!("File '{}' not found or failed to read: {}", file_id, e)))
+            }
+        }
+    }
+
+    pub fn read_file_buffer(&self, py: Python<'_>, file_id: &str) -> PyResult<NraBuffer> {
+        let file_id_str = file_id.to_string();
+        let inner = self.inner.clone();
+        
+        let is_embedding = file_id.ends_with(".f32") || file_id.ends_with(".emb") || file_id.ends_with(".embeddings");
+        
+        if is_embedding {
+            let result = py.allow_threads(move || {
+                inner.read_file(&file_id_str)
+            });
+            match result {
+                Ok(data) => {
+                    let len = data.len();
+                    Ok(NraBuffer {
+                        data: Arc::new(data),
+                        offset: 0,
+                        len,
+                    })
+                }
+                Err(e) => {
+                    Err(PyKeyError::new_err(format!("File '{}' not found or failed to read: {}", file_id, e)))
+                }
+            }
+        } else {
+            let result = py.allow_threads(move || {
+                inner.read_file_slice(&file_id_str)
+            });
+            match result {
+                Ok((block_data, offset, len)) => {
+                    Ok(NraBuffer {
+                        data: block_data,
+                        offset,
+                        len,
+                    })
+                }
+                Err(e) => {
+                    Err(PyKeyError::new_err(format!("File '{}' not found or failed to read: {}", file_id, e)))
+                }
+            }
+        }
+    }
+
+    pub fn read_file_by_index_buffer(&self, py: Python<'_>, idx: usize) -> PyResult<NraBuffer> {
+        let inner = self.inner.clone();
+        
+        let file_ids = inner.file_ids();
+        if idx >= file_ids.len() {
+            return Err(PyKeyError::new_err(format!("Index {} out of bounds", idx)));
+        }
+        let file_id = &file_ids[idx];
+        let is_embedding = file_id.ends_with(".f32") || file_id.ends_with(".emb") || file_id.ends_with(".embeddings");
+
+        if is_embedding {
+            let file_id_str = file_id.clone();
+            let result = py.allow_threads(move || {
+                inner.read_file(&file_id_str)
+            });
+            match result {
+                Ok(data) => {
+                    let len = data.len();
+                    Ok(NraBuffer {
+                        data: Arc::new(data),
+                        offset: 0,
+                        len,
+                    })
+                }
+                Err(e) => {
+                    Err(PyKeyError::new_err(format!("Index {} failed to read: {}", idx, e)))
+                }
+            }
+        } else {
+            let result = py.allow_threads(move || {
+                inner.read_file_slice_by_index(idx)
+            });
+            match result {
+                Ok((block_data, offset, len)) => {
+                    Ok(NraBuffer {
+                        data: block_data,
+                        offset,
+                        len,
+                    })
+                }
+                Err(e) => {
+                    Err(PyKeyError::new_err(format!("Index {} failed to read: {}", idx, e)))
+                }
             }
         }
     }
@@ -712,6 +830,7 @@ impl PoincareEmaPredictor {
 fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Archive>()?;
     m.add_class::<BetaArchive>()?;
+    m.add_class::<NraBuffer>()?;
     m.add_class::<CloudArchive>()?;
     m.add_class::<DeterministicSampler>()?;
     m.add_class::<DataLoaderCheckpoint>()?;

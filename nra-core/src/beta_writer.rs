@@ -155,23 +155,24 @@ impl BetaWriter {
             .iter_ordered()
             .collect();
 
-        // DNA Codon Packing: Sort chunks by Shannon entropy
-        let mut chunks_with_entropy: Vec<((&[u8; 32], &[u8]), f64)> = all_chunks
-            .into_iter()
-            .map(|(hash, data)| {
-                let entropy = codec::calculate_entropy(data);
-                ((hash, data), entropy)
-            })
-            .collect();
+        // Coalesced Locality Grouping (v6.5):
+        // Split chunks into two pools based on entropy (threshold 6.5) to keep homogeneous blocks,
+        // but preserve original file locality (insertion order from iter_ordered) within each pool!
+        let mut compressible_chunks = Vec::new();
+        let mut incompressible_chunks = Vec::new();
 
-        // Sort by entropy (stable sort to keep deterministic order for equal values)
-        chunks_with_entropy.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (hash, data) in all_chunks {
+            let entropy = codec::calculate_entropy(data);
+            if entropy <= 6.5 {
+                compressible_chunks.push((hash, data));
+            } else {
+                incompressible_chunks.push((hash, data));
+            }
+        }
 
-        // Reconstruct all_chunks in sorted order
-        let all_chunks: Vec<(&[u8; 32], &[u8])> = chunks_with_entropy
-            .into_iter()
-            .map(|(chunk, _)| chunk)
-            .collect();
+        let mut all_chunks = Vec::with_capacity(compressible_chunks.len() + incompressible_chunks.len());
+        all_chunks.extend(compressible_chunks);
+        all_chunks.extend(incompressible_chunks);
 
         // Group into blocks of ~SOLID_BLOCK_SIZE
         struct BlockPlan {

@@ -151,6 +151,10 @@ pub struct BetaReader {
 /// At 4 MB per block, 64 entries ≈ 256 MB max cache footprint.
 const MAX_CACHED_BLOCKS: usize = 64;
 
+thread_local! {
+    static LAST_BLOCK: std::cell::RefCell<Option<(usize, u64, std::sync::Arc<Vec<u8>>)>> = std::cell::RefCell::new(None);
+}
+
 impl BetaReader {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let mut file = File::open(path.as_ref())?;
@@ -778,10 +782,27 @@ impl BetaReader {
 
     /// Helper to load, verify, decrypt, and decompress block directly.
     fn get_or_load_block(&self, block_offset: u64, compressed_size: usize, expected_crc: u32, encrypted: bool) -> io::Result<Arc<Vec<u8>>> {
+        let self_ptr = self as *const Self as usize;
+        if let Some(block) = LAST_BLOCK.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some((reader_ptr, offset, ref block)) = *borrow {
+                if reader_ptr == self_ptr && offset == block_offset {
+                    return Some(block.clone());
+                }
+            }
+            None
+        }) {
+            self.metrics.record_cache_hit();
+            return Ok(block);
+        }
+
         {
             let cache = self.cache.lock().unwrap();
             if let Some(block) = cache.block_cache.get(&block_offset) {
                 self.metrics.record_cache_hit();
+                LAST_BLOCK.with(|cell| {
+                    *cell.borrow_mut() = Some((self_ptr, block_offset, block.clone()));
+                });
                 return Ok(block.clone());
             }
         }
@@ -790,6 +811,9 @@ impl BetaReader {
             if let Some(data) = shm.read_quantum(block_offset) {
                 self.metrics.record_cache_hit();
                 let block = Arc::new(data);
+                LAST_BLOCK.with(|cell| {
+                    *cell.borrow_mut() = Some((self_ptr, block_offset, block.clone()));
+                });
                 let mut cache = self.cache.lock().unwrap();
                 if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
                     if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
@@ -804,6 +828,9 @@ impl BetaReader {
             if let Some(data) = shm.read_block(block_offset) {
                 self.metrics.record_cache_hit();
                 let block = Arc::new(data);
+                LAST_BLOCK.with(|cell| {
+                    *cell.borrow_mut() = Some((self_ptr, block_offset, block.clone()));
+                });
                 let mut cache = self.cache.lock().unwrap();
                 if cache.block_cache.len() >= MAX_CACHED_BLOCKS {
                     if let Some(oldest_offset) = cache.block_cache_order.first().copied() {
@@ -875,6 +902,10 @@ impl BetaReader {
         }
         cache.block_cache_order.push(block_offset);
         cache.block_cache.insert(block_offset, block.clone());
+
+        LAST_BLOCK.with(|cell| {
+            *cell.borrow_mut() = Some((self_ptr, block_offset, block.clone()));
+        });
 
         Ok(block)
     }
@@ -1180,6 +1211,158 @@ impl BetaReader {
 
         self.metrics.record_file_read();
         Ok(offset)
+    }
+
+    /// Read file slice by sample index. Returns (block_data, inner_offset, original_size).
+    pub fn read_file_slice_by_index(&self, idx: usize) -> io::Result<(Arc<Vec<u8>>, usize, usize)> {
+        if idx >= self.file_id_cache.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Index out of bounds"));
+        }
+        let file_id = &self.file_id_cache[idx];
+
+        if let Some((offset, size)) = self.flat_manifest_bytes {
+            let manifest_buf = &self.mmap[offset..offset + size];
+            let r = if manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6) {
+                crate::varint_manifest::VarintManifest::lookup_raw(manifest_buf, idx)?
+            } else {
+                crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "File not found in flat manifest"))?
+            };
+
+            self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset, file_id);
+            let encrypted = (r.flags & 0x100) != 0;
+            let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
+            let inner_offset = r.inner_offset as usize;
+            let original_size = r.original_size as usize;
+            let end = inner_offset + original_size;
+            if end > block_data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Chunk inner offset out of bounds in flat path: {}..{} > {}", inner_offset, end, block_data.len()),
+                ));
+            }
+            self.metrics.record_file_read();
+            self.metrics.record_chunk_read(original_size as u64);
+            Ok((block_data, inner_offset, original_size))
+        } else {
+            let file_record = &self.manifest().files[idx];
+            if file_record.chunks.len() == 1 {
+                let hash = &file_record.chunks[0];
+                let chunk_idx = *self.chunk_index.get(hash).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Chunk index lookup failed")
+                })?;
+                let record = &self.manifest().chunk_table[chunk_idx];
+                let block_offset = record.offset;
+                self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
+                let inner_offset = record.inner_offset as usize;
+                let original_size = record.original_size as usize;
+
+                let encrypted = self.manifest().summary.encrypted;
+                let block_data = self.get_or_load_block(
+                    block_offset,
+                    record.compressed_size as usize,
+                    record.crc32,
+                    encrypted,
+                )?;
+                let end = inner_offset + original_size;
+                if end > block_data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Chunk inner offset out of bounds: {}..{} > {}", inner_offset, end, block_data.len()),
+                    ));
+                }
+                self.metrics.record_file_read();
+                self.metrics.record_chunk_read(original_size as u64);
+                Ok((block_data, inner_offset, original_size))
+            } else {
+                let mut data = Vec::with_capacity(file_record.original_size as usize);
+                for hash in &file_record.chunks {
+                    let chunk_data = self.read_chunk(hash)?;
+                    data.extend_from_slice(&chunk_data);
+                }
+                let original_size = data.len();
+                self.metrics.record_file_read();
+                Ok((Arc::new(data), 0, original_size))
+            }
+        }
+    }
+
+    /// Read file content by sample index.
+    pub fn read_file_by_index(&self, idx: usize) -> io::Result<Vec<u8>> {
+        if idx >= self.file_id_cache.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Index out of bounds"));
+        }
+        let file_id = &self.file_id_cache[idx];
+        let (block_data, offset, len) = self.read_file_slice_by_index(idx)?;
+        let raw_data = block_data[offset..offset + len].to_vec();
+        if let Some(untransposed) = crate::bit_slicer::untranspose_bytes_if_embedding(file_id, &raw_data) {
+            return Ok(untransposed);
+        }
+        Ok(raw_data)
+    }
+
+    /// Read file slice by file ID. Returns (block_data, inner_offset, original_size).
+    pub fn read_file_slice(&self, file_id: &str) -> io::Result<(Arc<Vec<u8>>, usize, usize)> {
+        if let Some(r) = self.lookup_file_record(file_id) {
+            self.ai_prefetcher.lock().unwrap().record_transition(r.block_offset, file_id);
+            let encrypted = (r.flags & 0x100) != 0;
+            let block_data = self.get_or_load_block(r.block_offset, r.compressed_size as usize, r.crc32, encrypted)?;
+            let inner_offset = r.inner_offset as usize;
+            let original_size = r.original_size as usize;
+            let end = inner_offset + original_size;
+            if end > block_data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Chunk inner offset out of bounds in flat path: {}..{} > {}", inner_offset, end, block_data.len()),
+                ));
+            }
+            self.metrics.record_file_read();
+            self.metrics.record_chunk_read(original_size as u64);
+            Ok((block_data, inner_offset, original_size))
+        } else {
+            let idx = *self.file_index.get(file_id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
+            })?;
+            let file_record = &self.manifest().files[idx];
+            if file_record.chunks.len() == 1 {
+                let hash = &file_record.chunks[0];
+                let chunk_idx = *self.chunk_index.get(hash).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Chunk index lookup failed")
+                })?;
+                let record = &self.manifest().chunk_table[chunk_idx];
+                let block_offset = record.offset;
+                self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
+                let inner_offset = record.inner_offset as usize;
+                let original_size = record.original_size as usize;
+
+                let encrypted = self.manifest().summary.encrypted;
+                let block_data = self.get_or_load_block(
+                    block_offset,
+                    record.compressed_size as usize,
+                    record.crc32,
+                    encrypted,
+                )?;
+                let end = inner_offset + original_size;
+                if end > block_data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Chunk inner offset out of bounds: {}..{} > {}", inner_offset, end, block_data.len()),
+                    ));
+                }
+                self.metrics.record_file_read();
+                self.metrics.record_chunk_read(original_size as u64);
+                Ok((block_data, inner_offset, original_size))
+            } else {
+                let mut data = Vec::with_capacity(file_record.original_size as usize);
+                for hash in &file_record.chunks {
+                    let chunk_data = self.read_chunk(hash)?;
+                    data.extend_from_slice(&chunk_data);
+                }
+                let original_size = data.len();
+                self.metrics.record_file_read();
+                Ok((Arc::new(data), 0, original_size))
+            }
+        }
     }
 
     /// Prefetch blocks for upcoming file IDs.
@@ -1562,6 +1745,16 @@ impl Drop for BetaReader {
                 let _ = handle.join();
             }
         }
+        // Invalidate thread-local cache for this reader instance to prevent address-reuse collisions
+        let self_ptr = self as *const Self as usize;
+        LAST_BLOCK.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some((reader_ptr, _, _)) = *borrow {
+                if reader_ptr == self_ptr {
+                    *borrow = None;
+                }
+            }
+        });
     }
 }
 
