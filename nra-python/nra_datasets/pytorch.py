@@ -19,6 +19,13 @@ import nra
 
 logger = logging.getLogger(__name__)
 
+def _safe_bytes(data: Any) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if hasattr(data, "tobytes"):
+        return data.tobytes()
+    return bytes(data)
+
 class NRAMapDataset(Dataset):
     """
     Map-style PyTorch Dataset for local NRA BETA archives.
@@ -140,7 +147,7 @@ class NRAMapDataset(Dataset):
         self._update_latency_and_get_ratio(dt)
 
         if self.transform is not None:
-            data = self.transform(raw_bytes)
+            data = self.transform(_safe_bytes(raw_bytes))
         elif self.return_tensors:
             data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
         else:
@@ -316,7 +323,7 @@ class NRACloudDataset(Dataset):
         self._update_latency_and_get_ratio(dt)
 
         if self.transform is not None:
-            data = self.transform(raw_bytes)
+            data = self.transform(_safe_bytes(raw_bytes))
         elif self.return_tensors:
             data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
         else:
@@ -565,7 +572,7 @@ class NRAIterableDataset(IterableDataset):
                 self._update_latency_and_get_ratio(dt)
 
                 if self.transform is not None:
-                    data = self.transform(raw_bytes)
+                    data = self.transform(_safe_bytes(raw_bytes))
                 elif self.return_tensors:
                     data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
                 else:

@@ -148,12 +148,25 @@ expect {{
         "fi && "
         # 2. Install pip/uv if missing
         "echo '🐍 Installing python dependencies...' && "
-        "pip3 install --upgrade pip && "
-        "if ! command -v uv &> /dev/null; then "
-        "  pip3 install uv; "
+        # 3. Detect GPU and CUDA version to install compatible PyTorch dynamically
+        "CUDA_VER=$(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9]*\\.[0-9]*' | cut -d: -f2 | xargs || echo '') && "
+        "if [ ! -z \"$CUDA_VER\" ]; then "
+        "  echo \"📊 Detected Remote CUDA Version: $CUDA_VER\"; "
+        "  MAJOR_VER=$(echo $CUDA_VER | cut -d. -f1); "
+        "  if [ \"$MAJOR_VER\" -ge 12 ]; then "
+        "    echo \"🚀 Installing PyTorch with CUDA 12.4 compatibility... \"; "
+        "    uv pip install maturin pytest datasets zstandard --system && "
+        "    uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 --system --upgrade; "
+        "  else "
+        "    echo \"🚀 Installing PyTorch with CUDA 12.1 compatibility... \"; "
+        "    uv pip install maturin pytest datasets zstandard --system && "
+        "    uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121 --system --upgrade; "
+        "  fi; "
+        "else "
+        "  echo \"🖥 No NVIDIA GPU / CUDA detected. Installing CPU-only PyTorch...\"; "
+        "  uv pip install maturin pytest datasets zstandard --system && "
+        "  uv pip install torch torchvision --system --upgrade; "
         "fi && "
-        # 3. Install packages via uv for blazing fast speed
-        "uv pip install maturin pytest torch torchvision datasets zstandard --system && "
         # 4. Build NRA Rust/Python bindings in release mode
         "echo '🛠 Compiling NRA project on server...' && "
         "cd ~/nra/nra-python && maturin develop --release && "
@@ -164,7 +177,7 @@ expect {{
     
     ssh_script = f"""#!/usr/bin/expect -f
 set timeout 1200
-spawn ssh -p {port} -o StrictHostKeyChecking=no {user}@{ip} "{remote_commands}"
+spawn ssh -p {port} -o StrictHostKeyChecking=no {user}@{ip} {{ {remote_commands} }}
 expect {{
     "password:" {{
         send "{password}\\r"

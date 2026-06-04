@@ -435,14 +435,244 @@ class PurePythonBetaWriter:
         self._file.write(header)
         self._file.close()
 
+def delta_pack(archive_path: str, new_files: List[Tuple[str, bytes]]) -> int:
+    """
+    Append new files incrementally to an existing NRA archive in Pure-Python.
+    """
+    archive_path = os.path.abspath(archive_path)
+    
+    # 1. If file does not exist, initialize a new archive
+    if not os.path.exists(archive_path):
+        writer = PurePythonBetaWriter(archive_path)
+        for fid, data in new_files:
+            writer.write_file(fid, data)
+        writer.close()
+        return len(new_files)
+        
+    # 2. Read existing manifest
+    reader = PurePythonBetaReader(archive_path)
+    
+    existing_records = []
+    known_hashes = {}
+    for idx, file_id in enumerate(reader.file_ids()):
+        rec = reader._get_record(idx)
+        existing_records.append({
+            "id": file_id,
+            "original_size": rec.original_size,
+            "inner_offset": rec.inner_offset,
+            "block_offset": rec.block_offset,
+            "compressed_size": rec.compressed_size,
+            "crc32": rec.crc32,
+            "hash": rec.hash,
+            "flags": rec.flags
+        })
+        known_hashes[rec.hash] = existing_records[-1]
+
+    manifest_offset = reader.manifest_offset
+    total_stored_bytes = reader.total_stored_bytes
+    total_original_bytes = reader.total_original_bytes
+    total_chunks = reader.total_chunks
+    uuid_val = reader.uuid
+    
+    if hasattr(reader, "_file") and reader._file:
+        reader._file.close()
+
+    # 3. Start appending to the existing file at manifest_offset
+    f = open(archive_path, "rb+")
+    f.seek(manifest_offset)
+    f.truncate(manifest_offset)
+    
+    current_block = bytearray()
+    block_offset = manifest_offset
+    
+    new_records = []
+    added_count = 0
+    
+    for file_id, data in new_files:
+        original_size = len(data)
+        file_hash = zlib.crc32(data).to_bytes(4, "little") + b"\x00" * 28
+        
+        if file_hash in known_hashes:
+            # Deduplicated
+            dup = known_hashes[file_hash]
+            new_records.append({
+                "id": file_id,
+                "original_size": original_size,
+                "inner_offset": dup["inner_offset"],
+                "block_offset": dup["block_offset"],
+                "compressed_size": dup["compressed_size"],
+                "crc32": dup["crc32"],
+                "hash": file_hash,
+                "flags": dup["flags"]
+            })
+            total_original_bytes += original_size
+            continue
+            
+        if len(current_block) + original_size > 4 * 1024 * 1024 and len(current_block) > 0:
+            if zstd is None:
+                codec_tag = 0x00
+                compressed = bytes(current_block)
+            else:
+                codec_tag = 0x01
+                if hasattr(zstd, "compress"):
+                    compressed = zstd.compress(bytes(current_block), 3)
+                else:
+                    cctx = zstd.ZstdCompressor(level=3)
+                    compressed = cctx.compress(bytes(current_block))
+            block_data = bytes([codec_tag]) + compressed
+            crc32 = zlib.crc32(block_data) & 0xFFFFFFFF
+            compressed_size = len(block_data)
+            
+            f.write(block_data)
+            
+            for rec in new_records:
+                if "block_offset" not in rec:
+                    rec["block_offset"] = block_offset
+                    rec["compressed_size"] = compressed_size
+                    rec["crc32"] = crc32
+                    
+            block_offset += compressed_size
+            total_stored_bytes += compressed_size
+            current_block.clear()
+            
+        inner_offset = len(current_block)
+        current_block.extend(data)
+        
+        new_records.append({
+            "id": file_id,
+            "original_size": original_size,
+            "inner_offset": inner_offset,
+            "hash": file_hash,
+            "flags": 0
+        })
+        total_original_bytes += original_size
+        total_chunks += 1
+        added_count += 1
+        
+    if current_block:
+        if zstd is None:
+            codec_tag = 0x00
+            compressed = bytes(current_block)
+        else:
+            codec_tag = 0x01
+            if hasattr(zstd, "compress"):
+                compressed = zstd.compress(bytes(current_block), 3)
+            else:
+                cctx = zstd.ZstdCompressor(level=3)
+                compressed = cctx.compress(bytes(current_block))
+        block_data = bytes([codec_tag]) + compressed
+        crc32 = zlib.crc32(block_data) & 0xFFFFFFFF
+        compressed_size = len(block_data)
+        
+        f.write(block_data)
+        
+        for rec in new_records:
+            if "block_offset" not in rec:
+                rec["block_offset"] = block_offset
+                rec["compressed_size"] = compressed_size
+                rec["crc32"] = crc32
+                
+        block_offset += compressed_size
+        total_stored_bytes += compressed_size
+        current_block.clear()
+
+    all_records = existing_records + new_records
+    all_records.sort(key=lambda x: x["id"])
+    
+    string_table = bytearray()
+    string_offsets = []
+    for rec in all_records:
+        string_offsets.append(len(string_table))
+        string_table.extend(rec["id"].encode("utf-8") + b"\x00")
+        
+    landmarks = []
+    varint_data = bytearray()
+    
+    for i, rec in enumerate(all_records):
+        if i % 128 == 0:
+            landmarks.append(len(varint_data))
+            
+        varint_data.extend(rec["hash"])
+        varint_data.extend(encode_varint(rec["block_offset"]))
+        varint_data.extend(encode_varint(rec["inner_offset"]))
+        varint_data.extend(encode_varint(rec["original_size"]))
+        varint_data.extend(encode_varint(rec["compressed_size"]))
+        varint_data.extend(encode_varint(rec["crc32"]))
+        varint_data.extend(encode_varint(rec["flags"]))
+        varint_data.extend(encode_varint(string_offsets[i]))
+        
+    manifest = bytearray()
+    manifest.extend(MANIFEST_MAGIC_V6)
+    manifest.extend(struct.pack("<I", len(all_records)))
+    manifest.extend(struct.pack("<I", total_chunks))
+    manifest.extend(struct.pack("<Q", total_original_bytes))
+    manifest.extend(struct.pack("<Q", total_stored_bytes))
+    manifest.extend(uuid_val)
+    
+    landmarks_count = len(landmarks)
+    manifest.extend(struct.pack("<I", landmarks_count))
+    
+    current_len = len(manifest)
+    padding = (64 - (current_len % 64)) % 64
+    manifest.extend(b"\x00" * padding)
+    
+    for landmark in landmarks:
+        manifest.extend(struct.pack("<Q", landmark))
+        
+    varint_data_size = len(varint_data)
+    manifest.extend(struct.pack("<I", varint_data_size))
+    manifest.extend(varint_data)
+    manifest.extend(string_table)
+    
+    new_manifest_offset = block_offset
+    manifest_size = len(manifest)
+    
+    f.write(manifest)
+    
+    f.seek(0)
+    header = bytearray()
+    header.extend(MAGIC_BYTES)
+    header.extend(struct.pack("<H", 3))
+    header.extend(struct.pack("<H", 0))
+    header.extend(struct.pack("<Q", new_manifest_offset))
+    header.extend(struct.pack("<Q", manifest_size))
+    header.extend(struct.pack("<Q", HEADER_SIZE))
+    
+    f.write(header)
+    f.close()
+    
+    return added_count
+
 def mock_nra_module():
     """Inject mock classes into sys.modules under the name 'nra'."""
     class MockNraModule:
         BetaArchive = PurePythonBetaReader
         NraBuffer = NraBuffer
-        # Class placeholders
+        delta_pack = delta_pack
+        
         class CloudArchive:
             def __init__(self, url):
                 raise NotImplementedError("CloudArchive is not supported in the Pure-Python fallback.")
+                
+        class BetaWriter:
+            def __init__(self):
+                self.raw_mode = False
+                self.zstd_level = 3
+                self.files = []
+            def set_raw_mode(self, val):
+                self.raw_mode = val
+            def set_zstd_level(self, val):
+                self.zstd_level = val
+            def set_varint_manifest(self, val):
+                pass
+            def set_name(self, name):
+                pass
+            def add_file(self, file_id, data):
+                self.files.append((file_id, data))
+            def save(self, path):
+                writer = PurePythonBetaWriter(path, raw_mode=self.raw_mode, zstd_level=self.zstd_level)
+                for fid, data in self.files:
+                    writer.write_file(fid, data)
+                writer.close()
                 
     sys.modules["nra"] = MockNraModule

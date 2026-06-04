@@ -1,6 +1,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use nra_core::{NraReader, beta_reader::BetaReader};
+use nra_core::beta_writer::BetaWriter as CoreBetaWriter;
+use nra_core::delta::delta_pack as core_delta_pack;
+use nra_core::codec::Codec as CoreCodec;
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
 use std::sync::{Arc, Mutex};
@@ -825,6 +828,111 @@ impl PoincareEmaPredictor {
     }
 }
 
+fn parse_codec(codec: &str) -> PyResult<CoreCodec> {
+    match codec.to_lowercase().as_str() {
+        "none" => Ok(CoreCodec::None),
+        "zstd" => Ok(CoreCodec::Zstd),
+        "lz4" => Ok(CoreCodec::Lz4),
+        "dynamic" => Ok(CoreCodec::Dynamic),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Invalid codec: '{}'. Valid options: 'none', 'zstd', 'lz4', 'dynamic'",
+            codec
+        ))),
+    }
+}
+
+#[pyclass]
+pub struct BetaWriter {
+    inner: Option<CoreBetaWriter>,
+}
+
+impl BetaWriter {
+    fn get_mut(&mut self) -> PyResult<&mut CoreBetaWriter> {
+        self.inner.as_mut().ok_or_else(|| {
+            PyRuntimeError::new_err("BetaWriter has already been saved and consumed")
+        })
+    }
+}
+
+#[pymethods]
+impl BetaWriter {
+    #[new]
+    pub fn new() -> Self {
+        Self {
+            inner: Some(CoreBetaWriter::new()),
+        }
+    }
+
+    pub fn set_varint_manifest(&mut self, enabled: bool) -> PyResult<()> {
+        self.get_mut()?.set_varint_manifest(enabled);
+        Ok(())
+    }
+
+    pub fn set_raw_mode(&mut self, enabled: bool) -> PyResult<()> {
+        self.get_mut()?.set_raw_mode(enabled);
+        Ok(())
+    }
+
+    pub fn set_encryption_key(&mut self, key: [u8; 32]) -> PyResult<()> {
+        self.get_mut()?.set_encryption_key(key);
+        Ok(())
+    }
+
+    pub fn set_codec(&mut self, codec: &str) -> PyResult<()> {
+        let core_codec = parse_codec(codec)?;
+        self.get_mut()?.set_codec(core_codec);
+        Ok(())
+    }
+
+    pub fn set_zstd_level(&mut self, level: i32) -> PyResult<()> {
+        self.get_mut()?.set_zstd_level(level);
+        Ok(())
+    }
+
+    pub fn train_dictionary(&mut self, max_dict_size: usize) -> PyResult<()> {
+        self.get_mut()?.train_dictionary(max_dict_size)
+            .map_err(|e| PyIOError::new_err(format!("Failed to train dictionary: {}", e)))
+    }
+
+    pub fn set_name(&mut self, name: &str) -> PyResult<()> {
+        self.get_mut()?.set_name(name);
+        Ok(())
+    }
+
+    pub fn add_file(&mut self, id: &str, data: &[u8]) -> PyResult<()> {
+        self.get_mut()?.add_file(id, data);
+        Ok(())
+    }
+
+    pub fn print_stats(&self) -> PyResult<()> {
+        let inner = self.inner.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err("BetaWriter has already been saved and consumed")
+        })?;
+        inner.print_stats();
+        Ok(())
+    }
+
+    pub fn save(&mut self, path: &str) -> PyResult<()> {
+        let writer = self.inner.take().ok_or_else(|| {
+            PyRuntimeError::new_err("BetaWriter has already been saved and consumed")
+        })?;
+        writer.save(path)
+            .map_err(|e| PyIOError::new_err(format!("Failed to save archive: {}", e)))
+    }
+}
+
+#[pyfunction]
+pub fn delta_pack(archive_path: &str, new_files: Vec<(String, Vec<u8>)>) -> PyResult<usize> {
+    let path = std::path::Path::new(archive_path);
+    let temp_files: Vec<(&str, &[u8])> = new_files
+        .iter()
+        .map(|(id, data)| (id.as_str(), data.as_slice()))
+        .collect();
+
+    core_delta_pack(path, &temp_files)
+        .map_err(|e| PyIOError::new_err(format!("Delta pack failed: {}", e)))
+}
+
 /// A Python module implemented in Rust.
 #[pymodule]
 fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -838,6 +946,8 @@ fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GpuDirectBuffer>()?;
     m.add_class::<PoincareCompressor>()?;
     m.add_class::<PoincareEmaPredictor>()?;
+    m.add_class::<BetaWriter>()?;
+    m.add_function(wrap_pyfunction!(delta_pack, m)?)?;
     Ok(())
 }
 

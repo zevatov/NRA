@@ -70,11 +70,11 @@ def run_bg_compilation(dataset: Any, cache_path: str, ready_path: str):
     temp_path = cache_path + ".tmp"
     try:
         # Determine writer (Rust or Pure-Python fallback)
-        if hasattr(nra, "BetaWriter"):
-            # Rust version
-            writer = nra.BetaWriter(temp_path, raw_mode=False)
+        use_rust = hasattr(nra, "BetaWriter") and hasattr(nra.BetaWriter, "save")
+        
+        if use_rust:
+            writer = nra.BetaWriter()
         else:
-            # Fallback version
             from .pure_python_reader import PurePythonBetaWriter
             writer = PurePythonBetaWriter(temp_path, raw_mode=False)
 
@@ -91,7 +91,11 @@ def run_bg_compilation(dataset: Any, cache_path: str, ready_path: str):
                 # Serialize if not bytes
                 if not isinstance(val, bytes):
                     val = pickle.dumps(val)
-                writer.write_file(str(file_id), val)
+                
+                if use_rust:
+                    writer.add_file(str(file_id), val)
+                else:
+                    writer.write_file(str(file_id), val)
         else:
             # MapDataset
             for i in range(len(dataset)):
@@ -104,9 +108,16 @@ def run_bg_compilation(dataset: Any, cache_path: str, ready_path: str):
                 
                 if not isinstance(val, bytes):
                     val = pickle.dumps(val)
-                writer.write_file(str(file_id), val)
+                
+                if use_rust:
+                    writer.add_file(str(file_id), val)
+                else:
+                    writer.write_file(str(file_id), val)
 
-        writer.close()
+        if use_rust:
+            writer.save(temp_path)
+        else:
+            writer.close()
         
         # Atomically rename to target path and create ready sign
         os.rename(temp_path, cache_path)

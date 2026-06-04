@@ -76,6 +76,7 @@ class NRADistributedSampler(Sampler):
         self.shuffle = shuffle
         self.seed = seed
         self.drop_last = drop_last
+        self._ema_step_time = None
         
         self.total_size = len(self.dataset)
         
@@ -123,3 +124,50 @@ class NRADistributedSampler(Sampler):
 
     def __len__(self) -> int:
         return self.num_samples
+
+    def record_step_time(self, step_time: float):
+        """
+        Record the execution time of the current training step on this rank.
+        Calculates EMA step latency, shares it with all other ranks via all_gather,
+        and dynamically adjusts the dataset's holographic_ratio (active_ratio)
+        if this rank is a straggler compared to the cluster average.
+        """
+        if self._ema_step_time is None:
+            self._ema_step_time = step_time
+        else:
+            self._ema_step_time = 0.9 * self._ema_step_time + 0.1 * step_time
+
+        # Gather latencies from all DDP workers if distributed is initialized
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            world_size = torch.distributed.get_world_size()
+            device_str = "cuda" if torch.cuda.is_available() else "cpu"
+            tensor_self = torch.tensor([self._ema_step_time], dtype=torch.float32, device=device_str)
+            gather_list = [torch.zeros(1, dtype=torch.float32, device=device_str) for _ in range(world_size)]
+            
+            try:
+                torch.distributed.all_gather(gather_list, tensor_self)
+                all_emas = [t.item() for t in gather_list]
+            except Exception:
+                all_emas = [self._ema_step_time]
+        else:
+            all_emas = [self._ema_step_time]
+
+        mean_ema = sum(all_emas) / len(all_emas)
+        my_ema = self._ema_step_time
+
+        # Adjust dataset holographic ratio
+        if my_ema > mean_ema * 1.05:  # lagging by more than 5%
+            deficit = mean_ema / my_ema
+            new_ratio = max(0.1, min(1.0, deficit))
+        else:
+            new_ratio = 1.0
+
+        # Update target active_ratio in underlying dataset
+        ds = self.dataset
+        while hasattr(ds, "dataset") and ds != getattr(ds, "dataset", None):
+            ds = ds.dataset
+
+        if hasattr(ds, "holographic_ratio"):
+            ds.holographic_ratio = new_ratio
+            if hasattr(ds, "_active_ratio"):
+                ds._active_ratio = new_ratio
