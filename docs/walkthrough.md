@@ -2,6 +2,9 @@
 
 This technical specification details the architectural implementation, benchmarking methodology, and system design tradeoffs of the **Neural Ready Archive (NRA) v2.0 - v2.3** optimization tiers. The core objective of the NRA format is to significantly reduce input pipeline bottlenecks in Deep Learning training workflows by resolving CPU metadata parsing overhead, Inter-Process Communication (IPC) bottlenecks, and redundant Zstd/LZ4 decompression cycles across concurrent dataloading worker processes.
 
+> [!NOTE]
+> Подробные физические результаты крупномасштабного E2E-тестирования версий NRA v6.0 – v6.6 на удаленных GPU-нодах NVIDIA RTX 5090 Blackwell и локальных macOS-системах собраны в документе [NRA_BENCHMARK_REPORTS_COMBINED.md](file:///Users/stanislav/Desktop/проекты/NRA/nra/docs/NRA_BENCHMARK_REPORTS_COMBINED.md).
+
 ---
 
 ## 1. Architectural Blueprint & Systems Integration
