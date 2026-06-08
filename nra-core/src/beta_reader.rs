@@ -120,12 +120,12 @@ impl RiemannianSemanticPrefetcher {
 }
 
 pub struct BetaReader {
-    mmap: Mmap,
+    pub mmap: Mmap,
     file: File,
     #[allow(dead_code)]
     header: NraHeader,
     manifest_lazy: std::sync::OnceLock<BetaManifest>,
-    flat_manifest_bytes: Option<(usize, usize)>,
+    pub flat_manifest_bytes: Option<(usize, usize)>,
     /// Fast lookup: chunk hash → index into chunk_table
     chunk_index: HashMap<[u8; 32], usize>,
     /// Fast lookup: file_id → index into files
@@ -133,7 +133,7 @@ pub struct BetaReader {
     /// Bounded cache of decompressed blocks: block_offset → decompressed data.
     /// Limited to MAX_CACHED_BLOCKS entries to prevent OOM on large archives.
     cache: std::sync::Mutex<CacheInner>,
-    decryption_key: std::sync::RwLock<Option<[u8; 32]>>,
+    pub decryption_key: std::sync::RwLock<Option<[u8; 32]>>,
     metrics: Metrics,
     dictionary: Option<Vec<u8>>,
     /// Cached file IDs for zero-alloc access
@@ -145,6 +145,8 @@ pub struct BetaReader {
     prefetch_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     ai_prefetcher: std::sync::Mutex<RiemannianSemanticPrefetcher>,
     vector_index: std::sync::RwLock<Option<crate::vector_index::VectorIndex>>,
+    #[allow(dead_code)]
+    ebpf_prefetcher: std::sync::Mutex<Option<crate::ebpf_prefetcher::EbpfPrefetcher>>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -360,7 +362,31 @@ impl BetaReader {
             prefetch_thread: std::sync::Mutex::new(None),
             ai_prefetcher: std::sync::Mutex::new(RiemannianSemanticPrefetcher::new()),
             vector_index: std::sync::RwLock::new(None),
+            ebpf_prefetcher: std::sync::Mutex::new(None),
         };
+
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = reader.file.as_raw_fd();
+            let size = reader.mmap.len() as u64;
+            let mut prefetcher = crate::ebpf_prefetcher::EbpfPrefetcher::new();
+            let self_ptr = &reader as *const Self as usize;
+            if let Ok(_) = prefetcher.start_polling(move |_fd, offset, _len| {
+                let reader = unsafe { &*(self_ptr as *const Self) };
+                if let Some(current_block) = reader.find_block_offset_for_file_offset(offset) {
+                    if let Some(next_block) = reader.get_next_block_offset(current_block) {
+                        if let Some(size) = reader.get_block_compressed_size(next_block) {
+                            reader.advise_willneed(next_block, size);
+                        }
+                    }
+                }
+            }) {
+                let _ = prefetcher.register_archive(fd, size);
+                *reader.ebpf_prefetcher.lock().unwrap() = Some(prefetcher);
+            }
+        }
+
         reader.adjust_lookahead_based_on_ram();
         Ok(reader)
     }
@@ -600,6 +626,62 @@ impl BetaReader {
                         return Some(c.compressed_size as usize);
                     }
                 }
+            }
+        }
+        None
+    }
+
+    pub fn find_block_offset_for_file_offset(&self, file_offset: u64) -> Option<u64> {
+        let mut best = None;
+        if let Some(manifest) = self.manifest_lazy.get() {
+            for c in &manifest.chunk_table {
+                if c.offset <= file_offset {
+                    match best {
+                        None => best = Some(c.offset),
+                        Some(val) => {
+                            if c.offset > val {
+                                best = Some(c.offset);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.flat_manifest_bytes.is_some() {
+            let manifest = self.manifest();
+            for c in &manifest.chunk_table {
+                if c.offset <= file_offset {
+                    match best {
+                        None => best = Some(c.offset),
+                        Some(val) => {
+                            if c.offset > val {
+                                best = Some(c.offset);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn get_next_block_offset(&self, current_offset: u64) -> Option<u64> {
+        let mut offsets = Vec::new();
+        if let Some(manifest) = self.manifest_lazy.get() {
+            for c in &manifest.chunk_table {
+                offsets.push(c.offset);
+            }
+        } else if self.flat_manifest_bytes.is_some() {
+            let manifest = self.manifest();
+            for c in &manifest.chunk_table {
+                offsets.push(c.offset);
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        
+        if let Ok(idx) = offsets.binary_search(&current_offset) {
+            if idx + 1 < offsets.len() {
+                return Some(offsets[idx + 1]);
             }
         }
         None

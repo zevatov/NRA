@@ -147,7 +147,28 @@ impl Drop for GpuDirectBuffer {
 }
 
 unsafe impl Send for GpuDirectBuffer {}
-unsafe impl Sync for GpuDirectBuffer {}
+
+/// Decompress a batch of compressed GpuDirectBuffers into a batch of destination GpuDirectBuffers.
+pub fn decompress_buffers_gpu(
+    device_id: i32,
+    compressed: &[&GpuDirectBuffer],
+    compressed_sizes: &[usize],
+    decompressed: &mut [&mut GpuDirectBuffer],
+    max_decompressed_sizes: &[usize],
+    decryption_key: Option<&[u8; 32]>,
+) -> io::Result<Vec<usize>> {
+    let comp_ptrs: Vec<*const u8> = compressed.iter().map(|b| b.as_ptr()).collect();
+    let decomp_ptrs: Vec<*mut u8> = decompressed.iter_mut().map(|b| b.as_mut_ptr()).collect();
+    
+    crate::gpu_decompress::decompress_batch_gpu(
+        device_id,
+        &comp_ptrs,
+        compressed_sizes,
+        &decomp_ptrs,
+        max_decompressed_sizes,
+        decryption_key,
+    )
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,3 +1,5 @@
+#![cfg(not(target_family = "wasm"))]
+
 //! Shared Memory Block Cache: Zero-Copy, Cross-Process Block Cache.
 //! Uses POSIX Shared Memory and atomic CAS transitions to coordinate
 //! decompressions and block sharing between DataLoader workers.

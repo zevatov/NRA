@@ -846,6 +846,34 @@ impl PoincareEmaPredictor {
     }
 }
 
+#[pyclass]
+pub struct MarkovChainPredictor {
+    inner: nra_core::self_healing::MarkovChainPredictor,
+}
+
+#[pymethods]
+impl MarkovChainPredictor {
+    #[new]
+    pub fn new() -> Self {
+        Self {
+            inner: nra_core::self_healing::MarkovChainPredictor::new(),
+        }
+    }
+
+    pub fn observe(&mut self, file_id: &str) {
+        self.inner.observe(file_id);
+    }
+
+    pub fn predict(&self, last_file_id: &str, top_k: usize) -> Vec<String> {
+        self.inner.predict(last_file_id, top_k)
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+
 fn parse_codec(codec: &str) -> PyResult<CoreCodec> {
     match codec.to_lowercase().as_str() {
         "none" => Ok(CoreCodec::None),
@@ -879,6 +907,11 @@ impl BetaWriter {
         Self {
             inner: Some(CoreBetaWriter::new()),
         }
+    }
+
+    pub fn set_hot_files(&mut self, files: Vec<String>) -> PyResult<()> {
+        self.get_mut()?.set_hot_files(files);
+        Ok(())
     }
 
     pub fn set_varint_manifest(&mut self, enabled: bool) -> PyResult<()> {
@@ -940,6 +973,12 @@ impl BetaWriter {
 }
 
 #[pyfunction]
+pub fn optimize_archive_hot(input_path: &str, output_path: &str, hot_files: Vec<String>) -> PyResult<()> {
+    nra_core::optimize_archive_hot(input_path, output_path, hot_files)
+        .map_err(|e| PyIOError::new_err(format!("Failed to optimize hot archive: {}", e)))
+}
+
+#[pyfunction]
 pub fn delta_pack(archive_path: &str, new_files: Vec<(String, Vec<u8>)>) -> PyResult<usize> {
     let path = std::path::Path::new(archive_path);
     let temp_files: Vec<(&str, &[u8])> = new_files
@@ -964,8 +1003,10 @@ fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GpuDirectBuffer>()?;
     m.add_class::<PoincareCompressor>()?;
     m.add_class::<PoincareEmaPredictor>()?;
+    m.add_class::<MarkovChainPredictor>()?;
     m.add_class::<BetaWriter>()?;
     m.add_function(wrap_pyfunction!(delta_pack, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_archive_hot, m)?)?;
     Ok(())
 }
 

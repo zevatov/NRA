@@ -7,8 +7,10 @@ license.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-tokio = { workspace = true }
 tower-http = { version = "0.5", features = ["fs", "trace"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nra-core = { path = "../nra-core" }

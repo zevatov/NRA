@@ -5,9 +5,9 @@ use nra_core::{
     format::{NraHeader, HEADER_SIZE},
 };
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
-use std::time::{Instant, Duration};
+use std::time::Instant;
 use rand::{Rng, distributions::Alphanumeric};
 
 const NUM_FILES: usize = 2000;

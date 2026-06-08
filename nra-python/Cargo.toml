@@ -13,5 +13,7 @@ crate-type = ["cdylib"]
 nra-core = { path = "../nra-core" }
 pyo3 = { workspace = true, features = ["extension-module"] }
 anyhow.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 nra-registry = { path = "../nra-registry" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

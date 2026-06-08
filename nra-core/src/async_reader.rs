@@ -420,6 +420,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
 /// This allows spawning background tokio tasks that download and decompress
 /// blocks ahead of time, enabling GPU double-buffering (process block N
 /// while block N+1 is downloading).
+#[cfg(not(target_family = "wasm"))]
 impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
     /// Schedule background prefetch of blocks that will likely be needed soon.
     ///
@@ -440,4 +441,10 @@ impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
             });
         }
     }
+}
+
+#[cfg(target_family = "wasm")]
+impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
+    /// No-op prefetch on WebAssembly due to single-threaded runtime.
+    pub fn prefetch_blocks(self: &Arc<Self>, _block_offsets: &[u64]) {}
 }

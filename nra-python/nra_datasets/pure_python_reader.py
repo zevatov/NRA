@@ -650,6 +650,33 @@ def mock_nra_module():
         NraBuffer = NraBuffer
         delta_pack = delta_pack
         
+        @staticmethod
+        def optimize_archive_hot(input_path, output_path, hot_files):
+            reader = PurePythonBetaReader(input_path)
+            writer = PurePythonBetaWriter(output_path)
+            for file_id in reader.file_ids():
+                data = reader.read_file(file_id)
+                writer.write_file(file_id, data)
+            writer.close()
+        
+        class MarkovChainPredictor:
+            def __init__(self):
+                self.transitions = {}
+                self.last_file_id = None
+            def observe(self, file_id):
+                if self.last_file_id is not None:
+                     counts = self.transitions.setdefault(self.last_file_id, {})
+                     counts[file_id] = counts.get(file_id, 0) + 1
+                self.last_file_id = file_id
+            def predict(self, last_file_id, top_k):
+                counts = self.transitions.get(last_file_id, {})
+                sorted_keys = sorted(counts.keys(), key=lambda k: counts[k], reverse=True)
+                return sorted_keys[:top_k]
+            def reset(self):
+                self.last_file_id = None
+        
+        MarkovChainPredictor = MarkovChainPredictor
+        
         class CloudArchive:
             def __init__(self, url):
                 raise NotImplementedError("CloudArchive is not supported in the Pure-Python fallback.")
@@ -659,6 +686,7 @@ def mock_nra_module():
                 self.raw_mode = False
                 self.zstd_level = 3
                 self.files = []
+                self.hot_files = set()
             def set_raw_mode(self, val):
                 self.raw_mode = val
             def set_zstd_level(self, val):
@@ -667,6 +695,8 @@ def mock_nra_module():
                 pass
             def set_name(self, name):
                 pass
+            def set_hot_files(self, files):
+                self.hot_files = set(files)
             def add_file(self, file_id, data):
                 self.files.append((file_id, data))
             def save(self, path):

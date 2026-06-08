@@ -162,6 +162,48 @@ impl PoincareEmaPredictor {
     }
 }
 
+/// Speculative Markov Chain Predictor (Zeta Phase 2).
+/// Builds transition probability matrix to forecast future file ID requests.
+pub struct MarkovChainPredictor {
+    transitions: std::collections::HashMap<String, std::collections::HashMap<String, u32>>,
+    last_file_id: Option<String>,
+}
+
+impl MarkovChainPredictor {
+    pub fn new() -> Self {
+        Self {
+            transitions: std::collections::HashMap::new(),
+            last_file_id: None,
+        }
+    }
+
+    /// Observe a request for a file ID.
+    pub fn observe(&mut self, file_id: &str) {
+        if let Some(ref last) = self.last_file_id {
+            let counts = self.transitions.entry(last.clone()).or_insert_with(std::collections::HashMap::new);
+            *counts.entry(file_id.to_string()).or_insert(0) += 1;
+        }
+        self.last_file_id = Some(file_id.to_string());
+    }
+
+    /// Predict the next `top_k` file IDs that will be requested after `last_file_id`.
+    pub fn predict(&self, last_file_id: &str, top_k: usize) -> Vec<String> {
+        if let Some(counts) = self.transitions.get(last_file_id) {
+            let mut sorted: Vec<_> = counts.iter().collect();
+            // Sort by transition frequency in descending order
+            sorted.sort_by(|a, b| b.1.cmp(a.1));
+            sorted.into_iter().take(top_k).map(|(k, _)| k.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Resets the predictor history.
+    pub fn reset(&mut self) {
+        self.last_file_id = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +243,21 @@ mod tests {
         let predictions = predictor.predict_and_prefetch(3.0, 2, &idx);
         assert!(!predictions.is_empty());
         assert_eq!(predictions[0], "sample_c");
+    }
+
+    #[test]
+    fn test_markov_chain_prediction() {
+        let mut predictor = MarkovChainPredictor::new();
+        predictor.observe("file_a");
+        predictor.observe("file_b");
+        predictor.observe("file_a");
+        predictor.observe("file_b");
+        predictor.observe("file_a");
+        predictor.observe("file_c"); // transitions: a -> b (2 times), a -> c (1 time)
+
+        let preds = predictor.predict("file_a", 2);
+        assert_eq!(preds.len(), 2);
+        assert_eq!(preds[0], "file_b");
+        assert_eq!(preds[1], "file_c");
     }
 }

@@ -203,6 +203,20 @@ enum Commands {
         #[arg(short, long)]
         url: String,
     },
+    /// Optimize a BETA archive by grouping hot files and packing them uncompressed
+    OptimizeBetaHot {
+        /// Input .nra archive path
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Output optimized .nra archive path
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Path to JSON file containing a list of hot file IDs
+        #[arg(short, long)]
+        hot_list: PathBuf,
+    },
 }
 
 fn collect_files_recursive(base_dir: &Path, current_dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
@@ -500,6 +514,19 @@ fn recover_beta_archive(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn optimize_beta_hot(input: &Path, output: &Path, hot_list_path: &Path) -> Result<()> {
+    println!("🔥 Optimizing BETA archive: {} -> {}", input.display(), output.display());
+    let content = fs::read_to_string(hot_list_path)
+        .context("Failed to read hot list JSON file")?;
+    let hot_files: Vec<String> = serde_json::from_str(&content)
+        .context("Failed to parse hot list JSON file. Must be a JSON array of strings.")?;
+    println!("   Hot files count: {}", hot_files.len());
+    nra_core::optimize_archive_hot(input, output, hot_files)
+        .context("Failed to optimize hot archive")?;
+    println!("✅ Hot optimization completed successfully!");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -527,6 +554,7 @@ fn main() -> Result<()> {
         Commands::CheckBeta { input } => check_beta_archive(&input)?,
         Commands::RecoverBeta { input, output } => recover_beta_archive(&input, &output)?,
         Commands::Push { input, url } => push_directory(&input, &url)?,
+        Commands::OptimizeBetaHot { input, output, hot_list } => optimize_beta_hot(&input, &output, &hot_list)?,
     }
 
     Ok(())

@@ -182,7 +182,7 @@ impl Filesystem for NraFuse {
                 // Check file cache first to avoid re-decompressing on every 128KB read call
                 let mut cache = self.file_cache.lock().unwrap();
                 if !cache.contains_key(&ino) {
-                    let mut reader = self.reader.lock().unwrap();
+                    let reader = self.reader.lock().unwrap();
                     if let Ok(data) = reader.read_file(file_id) {
                         // Evict oldest entry if cache is full
                         let mut order = self.file_cache_order.lock().unwrap();

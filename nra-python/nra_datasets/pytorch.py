@@ -58,7 +58,8 @@ class NRAMapDataset(Dataset):
         transform: Optional[Callable[[bytes], Any]] = None,
         return_tensors: bool = False,
         holographic_ratio: Optional[float] = None,
-        adaptive_relativistic_balance: bool = True
+        adaptive_relativistic_balance: bool = True,
+        prefetch_lookahead: int = 16
     ):
         """
         Initialize the local NRA dataset.
@@ -79,6 +80,7 @@ class NRAMapDataset(Dataset):
         self.return_tensors = return_tensors
         self.holographic_ratio = holographic_ratio
         self.adaptive_relativistic_balance = adaptive_relativistic_balance
+        self.prefetch_lookahead = prefetch_lookahead
         self._ema_latency = None
         self.hardware_layer = self._detect_hardware_layer()
         logger.info(f"NRA Hardware-Aware Cascade: Selected layer -> {self.hardware_layer}")
@@ -88,6 +90,8 @@ class NRAMapDataset(Dataset):
         temp_archive = nra.BetaArchive(self.archive_path)
         self.file_ids = temp_archive.file_ids()
         self._archive = None  # Process-local cache
+        self._markov_predictor = None
+        self._access_counts = {}
 
     def _detect_hardware_layer(self) -> str:
         import sys
@@ -114,6 +118,12 @@ class NRAMapDataset(Dataset):
         if self._archive is None:
             self._archive = nra.BetaArchive(self.archive_path)
         return self._archive
+
+    def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
+        """Get or lazily initialize the Markov Chain Predictor."""
+        if getattr(self, "_markov_predictor", None) is None:
+            self._markov_predictor = nra.MarkovChainPredictor()
+        return self._markov_predictor
 
     def __len__(self) -> int:
         return len(self.file_ids)
@@ -159,6 +169,28 @@ class NRAMapDataset(Dataset):
         archive = self._get_archive()
         file_id = self.file_ids[idx]
         
+        # Track access counts
+        self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+        
+        # Train and predict transitions using the Markov Chain Predictor
+        predictor = self._get_markov_predictor()
+        predictor.observe(file_id)
+        
+        # Speculative prefetching schedule
+        if self.prefetch_lookahead > 0:
+            predicted_ids = predictor.predict(file_id, self.prefetch_lookahead)
+            if not predicted_ids:
+                # Fallback to sequential prediction
+                total_files = len(self.file_ids)
+                predicted_ids = [
+                    self.file_ids[(idx + i) % total_files]
+                    for i in range(1, 1 + self.prefetch_lookahead)
+                ]
+            try:
+                archive.set_prefetch_schedule(predicted_ids)
+            except Exception as e:
+                logger.warning(f"Failed to set prefetch schedule: {e}")
+
         ratio = self._active_ratio
         
         if self.return_tensors and self.transform is None and ratio >= 1.0:
@@ -188,6 +220,19 @@ class NRAMapDataset(Dataset):
             data = raw_bytes
         return file_id, data
 
+    def save_hot_list(self, path: str, threshold: int = 1):
+        """Save hot file list (accessed at least `threshold` times) to a JSON file."""
+        import json
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        with open(path, "w") as f:
+            json.dump(hot_files, f)
+
+    def create_hot_archive(self, output_path: str, threshold: int = 1):
+        """Optimize and create a hot archive (.nra.hot) based on access counts."""
+        import nra
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        nra.optimize_archive_hot(self.archive_path, output_path, hot_files)
+
     def get_curriculum_sorter(self) -> Any:
         """
         Create and return a curriculum sorter (NRACurriculumSorter) for this dataset
@@ -206,11 +251,13 @@ class NRAMapDataset(Dataset):
     def __getstate__(self):
         state = self.__dict__.copy()
         state['_archive'] = None
+        state['_markov_predictor'] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._archive = None
+        self._markov_predictor = None
 
 
 class NRACloudDataset(Dataset):
@@ -272,12 +319,20 @@ class NRACloudDataset(Dataset):
         temp_archive = nra.CloudArchive(url)
         self.file_ids = temp_archive.file_ids()
         self._archive = None
+        self._markov_predictor = None
+        self._access_counts = {}
 
     def _get_archive(self) -> nra.CloudArchive:
         """Process-safe archive accessor (lazy initialization)."""
         if self._archive is None:
             self._archive = nra.CloudArchive(self.url)
         return self._archive
+
+    def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
+        """Get or lazily initialize the Markov Chain Predictor."""
+        if getattr(self, "_markov_predictor", None) is None:
+            self._markov_predictor = nra.MarkovChainPredictor()
+        return self._markov_predictor
 
     def __len__(self) -> int:
         return len(self.file_ids)
@@ -318,15 +373,24 @@ class NRACloudDataset(Dataset):
         archive = self._get_archive()
         file_id = self.file_ids[idx]
 
+        # Track access counts
+        self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+
+        # Train and predict transitions using the Markov Chain Predictor
+        predictor = self._get_markov_predictor()
+        predictor.observe(file_id)
+
         # 1. Trigger background prefetch for upcoming blocks
         if self.prefetch_lookahead > 0:
-            total_files = len(self.file_ids)
-            upcoming_ids = [
-                self.file_ids[(idx + i) % total_files]
-                for i in range(1, 1 + self.prefetch_lookahead)
-            ]
+            predicted_ids = predictor.predict(file_id, self.prefetch_lookahead)
+            if not predicted_ids:
+                total_files = len(self.file_ids)
+                predicted_ids = [
+                    self.file_ids[(idx + i) % total_files]
+                    for i in range(1, 1 + self.prefetch_lookahead)
+                ]
             # Convert upcoming ids to block offsets and trigger async prefetch
-            offsets = archive.next_block_offsets(upcoming_ids, max_blocks=4)
+            offsets = archive.next_block_offsets(predicted_ids, max_blocks=4)
             if offsets:
                 archive.prefetch_blocks(offsets)
 
@@ -364,6 +428,24 @@ class NRACloudDataset(Dataset):
             data = raw_bytes
         return file_id, data
 
+    def save_hot_list(self, path: str, threshold: int = 1):
+        """Save hot file list (accessed at least `threshold` times) to a JSON file."""
+        import json
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        with open(path, "w") as f:
+            json.dump(hot_files, f)
+
+    def create_hot_archive(self, output_path: str, threshold: int = 1):
+        """Optimize and create a hot archive (.nra.hot) based on access counts. Note: target must be local."""
+        import nra
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        # In a cloud context, the source path is a URL, but we need a local file for the Rust API.
+        # Since this method requires a local source path, we raise an error if self.archive_path is not present.
+        local_src = getattr(self, "archive_path", None)
+        if not local_src:
+            raise ValueError("create_hot_archive requires a local source archive path.")
+        nra.optimize_archive_hot(local_src, output_path, hot_files)
+
     def get_curriculum_sorter(self) -> Any:
         """
         Create and return a curriculum sorter (NRACurriculumSorter) for this dataset
@@ -380,11 +462,13 @@ class NRACloudDataset(Dataset):
     def __getstate__(self):
         state = self.__dict__.copy()
         state['_archive'] = None
+        state['_markov_predictor'] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._archive = None
+        self._markov_predictor = None
 
 
 class NRAIterableDataset(IterableDataset):
@@ -474,6 +558,8 @@ class NRAIterableDataset(IterableDataset):
         self.file_ids = temp_archive.file_ids()
         self._archive = None
         self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
+        self._markov_predictor = None
+        self._access_counts = {}
         import sys
         self.hardware_layer = self._detect_hardware_layer()
         logger.info(f"NRA Hardware-Aware Cascade (Iterable): Selected layer -> {self.hardware_layer}")
@@ -513,6 +599,12 @@ class NRAIterableDataset(IterableDataset):
             else:
                 self._archive = nra.BetaArchive(self.source)
         return self._archive
+
+    def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
+        """Get or lazily initialize the Markov Chain Predictor."""
+        if getattr(self, "_markov_predictor", None) is None:
+            self._markov_predictor = nra.MarkovChainPredictor()
+        return self._markov_predictor
 
     def _update_latency_and_get_ratio(self, dt: float) -> float:
         if not getattr(self, "adaptive_relativistic_balance", True):
@@ -582,11 +674,18 @@ class NRAIterableDataset(IterableDataset):
             schedule_ids = [self.file_ids[idx] for idx in indices]
             archive.set_prefetch_schedule(schedule_ids)
         
+        predictor = self._get_markov_predictor()
         try:
             for idx in indices:
                 import time
                 file_id = self.file_ids[idx]
                 
+                # Track access counts
+                self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+                
+                # Train the Markov Chain Predictor
+                predictor.observe(file_id)
+
                 ratio = self._active_ratio
                 
                 if self.return_tensors and self.transform is None and ratio >= 1.0 and not self.is_cloud:
@@ -642,6 +741,21 @@ class NRAIterableDataset(IterableDataset):
             except Exception:
                 pass
 
+    def save_hot_list(self, path: str, threshold: int = 1):
+        """Save hot file list (accessed at least `threshold` times) to a JSON file."""
+        import json
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        with open(path, "w") as f:
+            json.dump(hot_files, f)
+
+    def create_hot_archive(self, output_path: str, threshold: int = 1):
+        """Optimize and create a hot archive (.nra.hot) based on access counts. Note: target must be local."""
+        import nra
+        hot_files = [fid for fid, count in self._access_counts.items() if count >= threshold]
+        if self.is_cloud:
+            raise ValueError("create_hot_archive requires a local source archive path.")
+        nra.optimize_archive_hot(self.source, output_path, hot_files)
+
     def __del__(self):
         if hasattr(self, "_archive") and self._archive is not None:
             try:
@@ -661,9 +775,11 @@ class NRAIterableDataset(IterableDataset):
         state = self.__dict__.copy()
         state['_archive'] = None
         state['_sampler'] = None
+        state['_markov_predictor'] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._archive = None
         self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
+        self._markov_predictor = None

@@ -9,8 +9,10 @@ license.workspace = true
 nra-core = { path = "../nra-core" }
 clap.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 nra-registry = { path = "../nra-registry" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 rayon.workspace = true
 tar.workspace = true
 zip.workspace = true

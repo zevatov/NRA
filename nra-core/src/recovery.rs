@@ -6,7 +6,7 @@ use crate::checksum::calc_crc32;
 use crate::crypto;
 use crate::codec;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::collections::HashSet;
 use anyhow::{Result, Context};

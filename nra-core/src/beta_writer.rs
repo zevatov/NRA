@@ -33,6 +33,7 @@ pub struct BetaWriter {
     dictionary: Option<Vec<u8>>,
     pub raw_mode: bool,
     pub varint_manifest: bool,
+    pub hot_files: std::collections::HashSet<String>,
 }
 
 impl Default for BetaWriter {
@@ -54,7 +55,12 @@ impl BetaWriter {
             dictionary: None,
             raw_mode: false,
             varint_manifest: false,
+            hot_files: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn set_hot_files(&mut self, files: Vec<String>) {
+        self.hot_files = files.into_iter().collect();
     }
 
     pub fn set_varint_manifest(&mut self, enabled: bool) {
@@ -150,45 +156,79 @@ impl BetaWriter {
 
         // === Phase 1: Group chunks into solid blocks ===
         // Collect all unique chunks (zero-copy references to ChunkStore)
-        let mut all_chunks: Vec<(&[u8; 32], &[u8])> = self
+        let all_chunks: Vec<(&[u8; 32], &[u8])> = self
             .store
             .iter_ordered()
             .collect();
 
-        // Coalesced Locality Grouping (v6.5):
-        // Split chunks into two pools based on entropy (threshold 6.5) to keep homogeneous blocks,
-        // but preserve original file locality (insertion order from iter_ordered) within each pool!
+        // Metamorphic Codec & Hot-Cold Tiering (v6.8)
+        let mut hot_chunks_set = std::collections::HashSet::new();
+        for recipe in &self.recipes {
+            if self.hot_files.contains(&recipe.file_id) {
+                for &hash in &recipe.chunk_hashes {
+                    hot_chunks_set.insert(hash);
+                }
+            }
+        }
+
+        let mut hot_chunks = Vec::new();
         let mut compressible_chunks = Vec::new();
         let mut incompressible_chunks = Vec::new();
 
         for (hash, data) in all_chunks {
-            let entropy = codec::calculate_entropy(data);
-            if entropy <= 6.5 {
-                compressible_chunks.push((hash, data));
+            if hot_chunks_set.contains(hash) {
+                hot_chunks.push((hash, data));
             } else {
-                incompressible_chunks.push((hash, data));
+                let entropy = codec::calculate_entropy(data);
+                if entropy <= 6.5 {
+                    compressible_chunks.push((hash, data));
+                } else {
+                    incompressible_chunks.push((hash, data));
+                }
             }
         }
 
-        let mut all_chunks = Vec::with_capacity(compressible_chunks.len() + incompressible_chunks.len());
+        let hot_chunks_count = hot_chunks.len();
+        let mut all_chunks = Vec::with_capacity(hot_chunks.len() + compressible_chunks.len() + incompressible_chunks.len());
+        all_chunks.extend(hot_chunks);
         all_chunks.extend(compressible_chunks);
         all_chunks.extend(incompressible_chunks);
 
         // Group into blocks of ~SOLID_BLOCK_SIZE
         struct BlockPlan {
             chunk_indices: Vec<usize>, // indices into all_chunks
+            is_hot: bool,
         }
 
         let mut block_plans: Vec<BlockPlan> = Vec::new();
-        let mut current = BlockPlan { chunk_indices: Vec::new() };
-        let mut current_size: usize = 0;
+        
+        if hot_chunks_count > 0 {
+            let mut current = BlockPlan { chunk_indices: Vec::new(), is_hot: true };
+            let mut current_size: usize = 0;
+            for i in 0..hot_chunks_count {
+                let chunk_size = all_chunks[i].1.len();
+                current_size += chunk_size;
+                current.chunk_indices.push(i);
+                if current_size >= SOLID_BLOCK_SIZE {
+                    block_plans.push(current);
+                    current = BlockPlan { chunk_indices: Vec::new(), is_hot: true };
+                    current_size = 0;
+                }
+            }
+            if !current.chunk_indices.is_empty() {
+                block_plans.push(current);
+            }
+        }
 
-        for (i, (_, data)) in all_chunks.iter().enumerate() {
-            current_size += data.len();
+        let mut current = BlockPlan { chunk_indices: Vec::new(), is_hot: false };
+        let mut current_size: usize = 0;
+        for i in hot_chunks_count..all_chunks.len() {
+            let chunk_size = all_chunks[i].1.len();
+            current_size += chunk_size;
             current.chunk_indices.push(i);
             if current_size >= SOLID_BLOCK_SIZE {
                 block_plans.push(current);
-                current = BlockPlan { chunk_indices: Vec::new() };
+                current = BlockPlan { chunk_indices: Vec::new(), is_hot: false };
                 current_size = 0;
             }
         }
@@ -228,7 +268,9 @@ impl BetaWriter {
                 }
 
                 // Dynamic Codec selection & Phase Transition (LZ4 Hot-Swap)
-                let active_codec = if codec == codec::Codec::Dynamic {
+                let active_codec = if plan.is_hot {
+                    codec::Codec::None
+                } else if codec == codec::Codec::Dynamic {
                     let entropy = codec::calculate_entropy(&raw_buffer);
                     if entropy < 4.0 {
                         codec::Codec::Zstd
@@ -543,4 +585,39 @@ fn stabilize_beta_offsets(
     Err(io::Error::other(
         "BETA manifest offset stabilization did not converge",
     ))
+}
+
+pub fn optimize_archive_hot<P: AsRef<Path>, Q: AsRef<Path>>(
+    input_path: P,
+    output_path: Q,
+    hot_files: Vec<String>,
+) -> io::Result<()> {
+    let reader = crate::beta_reader::BetaReader::open(input_path.as_ref())?;
+    let mut writer = BetaWriter::new();
+    writer.set_name(&reader.manifest().summary.name);
+
+    let mut is_varint = false;
+    if let Some((offset, _)) = reader.flat_manifest_bytes {
+        if offset < reader.mmap.len() {
+            let magic = &reader.mmap[offset..std::cmp::min(offset + 4, reader.mmap.len())];
+            if magic == crate::varint_manifest::MANIFEST_MAGIC_V6 {
+                is_varint = true;
+            }
+        }
+    }
+    writer.set_varint_manifest(is_varint);
+
+    let key_opt = *reader.decryption_key.read().unwrap();
+    if let Some(key) = key_opt {
+        writer.set_encryption_key(key);
+    }
+
+    for file_id in reader.file_ids() {
+        let data = reader.read_file(file_id)?;
+        writer.add_file(file_id, &data);
+    }
+
+    writer.set_hot_files(hot_files);
+    writer.save(output_path)?;
+    Ok(())
 }

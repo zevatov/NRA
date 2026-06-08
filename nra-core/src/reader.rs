@@ -67,7 +67,7 @@ impl NraReader {
         let offset = record.offset;
         let inner_offset = record.inner_offset;
         let compressed_size = record.compressed_size as usize;
-        let original_size = record.original_size as usize;
+        let original_size = record.original_size;
         let expected_crc = record.crc32;
         let compression = record.compression;
 
@@ -123,7 +123,7 @@ impl NraReader {
 
         // Extract the specific file from the chunk using inner_offset
         let start = inner_offset as usize;
-        let end = start + original_size;
+        let end = start + original_size as usize;
 
         if end > decompressed.len() {
             return Err(io::Error::new(
