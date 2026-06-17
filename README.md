@@ -5,7 +5,7 @@
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-1.5.0-brightgreen)](https://pypi.org/project/nra/1.5.0/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.0-brightgreen)](https://pypi.org/project/nra/2.5.0/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -61,7 +61,7 @@ NRA extracts 100% of your CPU's multi-core power (thanks to Rust Rayon) and glue
 
 ## 🏆 Competitive Radar: NRA vs Everyone
 
-NRA v4.5 is the **only** format that scores maximum across **all** technical parameters — Cloud Streaming, Random Access, PyTorch Integration, Encryption, Deduplication, and Fault Tolerance.
+NRA v2.5.0 is the **only** format that scores maximum across **all** technical parameters — Cloud Streaming, Random Access, PyTorch Integration, Encryption, Deduplication, and Fault Tolerance.
 
 <div align="center">
   <img src="docs/assets/radar_en.png" alt="Competitive Radar" width="700"/>
@@ -84,32 +84,24 @@ pip install nra torch torchvision Pillow
 ```
 
 ```python
-import nra
 import io, torch
 from PIL import Image
 from torchvision import transforms
-from torch.utils.data import Dataset, DataLoader
+from nra_datasets.pytorch import NRAMapDataset
+from torch.utils.data import DataLoader
 
-class Food101Stream(Dataset):
-    def __init__(self, url):
-        self.archive = nra.CloudArchive(url)
-        self.file_ids = [f for f in self.archive.file_ids() if f.endswith('.jpg')]
-        self.transform = transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-        ])
-    
-    def __len__(self):
-        return len(self.file_ids)
-    
-    def __getitem__(self, idx):
-        raw = self.archive.read_file(self.file_ids[idx])
-        img = Image.open(io.BytesIO(raw)).convert('RGB')
-        return self.transform(img)
+def transform_fn(raw_bytes):
+    img = Image.open(io.BytesIO(raw_bytes)).convert('RGB')
+    return transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+    ])(img)
 
 # 5 GB dataset, 101,000 images — streamed from Hugging Face, not downloaded
-dataset = Food101Stream(
-    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra"
+dataset = NRAMapDataset(
+    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra",
+    transform=transform_fn,
+    filter_ext=".jpg",
 )
 loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
 
@@ -227,15 +219,13 @@ We built a complete suite of tools for seamless integration:
 
 | Milestone | Status | Description |
 |-----------|--------|-------------|
-| **1.0** Core Engine | ✅ Released | NRA Format Spec v4.5: Solid-block Zstd/LZ4 compression, B+ Tree manifest, CDC deduplication, AES-256-GCM encryption |
-| **1.0** Python SDK | ✅ Released | `CloudArchive` streaming, PyTorch DataLoader integration, `pip install nra` |
-| **1.0** CLI | ✅ Released | `pack`, `unpack`, `convert`, `stream-beta`, `mount` (FUSE), `verify-beta`, `push` |
-| **1.0** Delta Updates | ✅ Released | `nra-cli append` — append new data to existing `.nra` archives without full rebuild |
-| **1.0** NRA Registry | ✅ Released | Private self-hosted registry server (`nra-registry-server`) + `nra-cli push` for team dataset management |
-| **1.1** NRA Manager Pro | 🔧 In Progress | Cross-platform GUI application (Windows/Mac/Linux) with drag-and-drop archive management |
-| **1.2** Managed NRA CDN | 📋 Planned | Edge-caching proxy for enterprise data centers — zero-latency serving |
-| **1.3** Streaming Converter | 📋 Planned | Live conversion of remote `tar.gz`/`zip` datasets to NRA on-the-fly without intermediate storage |
-| **2.0** Multi-platform Wheels | 📋 Planned | Pre-built wheels for Linux/Windows/Mac on PyPI (no Rust toolchain required to install) |
+| **v2.0.0** Base | ✅ Released | NRA Format Spec: Solid-block Zstd/LZ4 compression, B+ Tree / Flat Binary manifest, CDC deduplication, AES-256-GCM encryption, Lock-Free MVCC Reader, Zero-Copy Photon Pipeline |
+| **v2.0.1** Stabilization | ✅ Released | Python SDK (`CloudArchive` streaming, PyTorch DataLoader integration), CLI (`pack`, `unpack`, `convert`, `mount`, `push`), Delta Updates, NRA Registry |
+| **v2.1.0** Lensing + Markov | ✅ Released | Gravitational Lensing Layout (Hilbert-curve file ordering), Markov-Chain Speculative Prefetch, Async SHM Ring Buffer, Cooperative Decompression Table |
+| **v2.2.0** io_uring SQPOLL | ✅ Released | Kernel Bypass io_uring with SQPOLL mode (Linux), Registered Buffers & Files, zero-syscall I/O path |
+| **v2.3.0** Metamorphic Codec | ✅ Released | Adaptive `.nra.hot` rewrite (Zstd → LZ4 → raw), Holographic Progressive Loading, Hardware-Aware Curriculum Sorting, Cache-Line Alignment (`NRA\x04`) |
+| **v2.5.0** Thread Workers | ✅ Released | Free-Threaded Python 3.13+ (no-GIL) Thread Workers, `NRAThreadedDataLoader`, 118 450+ FPS throughput |
+| **v3.0.0** nra:// + MCP + GUI + RAG | 🔮 Far Horizon | `nra://` protocol standard, MCP AI-agent integration, cross-platform GUI (NRA Manager Pro), Edge WASM streaming, AI-Prefetcher |
 
 ---
 

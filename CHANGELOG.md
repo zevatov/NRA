@@ -1,5 +1,46 @@
 # CHANGELOG / ЖУРНАЛ ИЗМЕНЕНИЙ
 
+## [v2.5.0] - 2026-06-17
+
+### Новые возможности (Features)
+- **Thread-Based Workers (ThreadPoolExecutor Loader) (#23):**
+  - Реализован экспериментальный многопоточный загрузчик `NRAThreadedDataLoader` на основе `concurrent.futures.ThreadPoolExecutor` в качестве легкой альтернативы стандартному PyTorch `DataLoader`.
+  - Загрузчик оптимизирован для Python 3.13+ Free-Threaded (no-GIL) и позволяет выполнять I/O операции и распаковку блоков параллельно без оверхеда на IPC и сериализацию.
+  - Добавлена функция `is_gil_disabled()` для автоопределения статуса GIL в рантайме.
+  - Реализован метод `to_threaded_loader` в классах `NRAMapDataset` и `NRAIterableDataset` для автоматического или принудительного перехода на `NRAThreadedDataLoader`.
+  - Добавлен автоматический fallback-режим: если GIL включен и не передан флаг `force=True`, загрузчик автоматически откатывается на стандартный PyTorch `DataLoader`.
+
+### Документация (Documentation)
+- **ai_rules.md:** Добавлено **Правило 68** (Thread Workers: experimental, no-GIL detection and fallback).
+- **nra_optimization_ideas.md:** Обновлен статус Идеи #23 (`[x] ВЫПОЛНЕНО (v2.5, EXPERIMENTAL)`).
+- **ПЛАН_v2x.md:** Фаза 5 переведена в статус `[ВЫПОЛНЕНО]`.
+- **Cargo.toml**: Версия повышена до `2.5.0`.
+
+### Тестирование (Testing)
+- Создан новый тестовый модуль `nra-python/tests/test_threaded_loader.py` с 10 юнит- и интеграционными тестами, покрывающими работу Map/Iterable датасетов в многопоточном режиме, fallback-логику, drop_last, custom collate и sampler.
+
+## [v2.3.0] - 2026-06-17
+
+### Новые возможности (Features)
+- **Metamorphic Codec (Hybrid Lazy Repacking) (#25):**
+  - Реализована фоновая ленивая запись декомпрессированных solid-блоков в сыром (raw) формате без оверхеда на сжатие/CPU во время первой эпохи обучения.
+  - Добавлен менеджер `MetamorphicManager` в Python с фоновым `ThreadPoolExecutor` и защитой от переполнения очереди (лимит 16 concurrent tasks) во избежание OOM.
+  - Реализован автоматический перехват (interception) горячих блоков во время последующих эпох (`epoch >= 2`) с загрузкой напрямую в Rust-кэш через `BetaArchive.insert_prefetched_block`, обходя дисковый I/O и ZSTD-распаковку оригинального архива.
+  - Реализован прозрачный fallback-режим на чтение оригинальных блоков при частичном кэшировании или отсутствии/повреждении файлов горячего кэша.
+- **Интеграция с PyTorch Dataset & DataLoader:**
+  - Поддержка `auto_metamorphic` и `hot_cache_dir` встроена в `NRAMapDataset` и `NRAIterableDataset`.
+  - Реализовано обнуление `_metamorphic_manager` в методах `__getstate__` и `__setstate__` для беспрепятственной pickling-сериализации воркеров DataLoader при `num_workers > 0`.
+  - Добавлено корректное завершение (`shutdown`) пула потоков менеджера в методах `__del__` датасетов для исключения утечки системных ресурсов.
+
+### Документация (Documentation)
+- **ai_rules.md:** Добавлено **Правило 67** (Metamorphic hybrid lazy strategy).
+- **nra_optimization_ideas.md:** Обновлен статус Идеи #25 (`[x] ВЫПОЛНЕНО (v2.3)`).
+- **ПЛАН_v2x.md:** Фаза 4 переведена в статус `[ВЫПОЛНЕНО]`.
+- **Cargo.toml** и `nra_datasets/__init__.py`: Версия повышена до `2.3.0`.
+
+### Тестирование (Testing)
+- Создан тестовый модуль `nra-python/tests/test_metamorphic.py` с 4 интеграционными и юнит-тестами (проверка работы менеджера, MapDataset, IterableDataset и корректность fallback-режима).
+
 ## [v2.2.0] - 2026-06-17
 
 ### Новые возможности (Features)

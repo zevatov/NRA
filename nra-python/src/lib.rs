@@ -355,6 +355,18 @@ impl BetaArchive {
         Ok((py_bytes.into(), crc, encrypted))
     }
 
+    pub fn read_block_decompressed(&self, py: Python<'_>, block_offset: u64) -> PyResult<PyObject> {
+        let block_data = self.inner.read_block_decompressed(block_offset)
+            .map_err(|e| PyIOError::new_err(format!("Failed to read decompressed block: {}", e)))?;
+        let py_bytes = pyo3::types::PyBytes::new_bound(py, &block_data);
+        Ok(py_bytes.into())
+    }
+
+    pub fn uuid(&self) -> PyResult<String> {
+        let uuid = self.inner.manifest().uuid;
+        Ok(uuid.iter().map(|b| format!("{:02x}", b)).collect())
+    }
+
     pub fn insert_prefetched_block(&self, offset: u64, decompressed: &[u8]) {
         self.inner.insert_prefetched_block(offset, decompressed.to_vec());
     }

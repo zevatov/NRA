@@ -61,9 +61,9 @@
 | 20 | **Mycelium Network Workers** | Микология (микоризные сети) | CPU **-50-60%**, decompress **-75%** | `[x] ВЫПОЛНЕНО (v2.1)` |
 | 21 | **Kernel Bypass io_uring SQPOLL** | DPDK (kernel bypass) | I/O syscalls **→ 0**, IOPS **+30-50%** | `[x] ВЫПОЛНЕНО (v2.2)` |
 | 22 | **Phase Transition Compression** | Термодинамика (фазовые переходы) | Pack speed **+20-40%** | `[x] ВЫПОЛНЕНО (v2.0)` |
-| 23 | **Thread-Based Workers** | Meta SPDL / Колония муравьёв | Throughput **+100-200%** | `[ ] НЕ НАЧАТО` |
+| 23 | **Thread-Based Workers** | Meta SPDL / Колония муравьёв | Throughput **+100-200%** | `[x] ВЫПОЛНЕНО (v2.5, EXPERIMENTAL)` |
 | 24 | **Speculative Markov Chain** | CPU спекулятивное выполнение | Shuffle hit rate **+40-70%** | `[x] ВЫПОЛНЕНО (v2.0)` |
-| 25 | **Metamorphic Codec** | Биология (метаморфоз) | Epoch 2+ **+100-300%** | `[ ] НЕ НАЧАТО` |
+| 25 | **Metamorphic Codec** | Биология (метаморфоз) | Epoch 2+ **+100-300%** | `[x] ВЫПОЛНЕНО (v2.3)` |
 | 26 | **Hardware nvcomp / QAT** | NVIDIA nvcomp / Intel QAT | CPU декомпрессии **→ 0%**, FPS **+100-300%** | `[ ] НЕ НАЧАТО (v2.2)` |
 | 27 | **WASM Edge Streaming** | WebAssembly | Edge/Browser streaming **0ms** start | `[ ] НЕ НАЧАТО (v2.2)` |
 | 28 | **Predictive AI-Prefetcher** | Markov / RNN | Hit rate **>99%** на нелинейных | `[ ] НЕ НАЧАТО (v2.2)` |
@@ -441,7 +441,7 @@ madvise(data_section, MADV_SEQUENTIAL);
 | 11 | **#16** Gravitational Lensing | 🔴 Высокий | Cache hits при shuffle | Hit rate ↑ > 30% |
 | 12 | **#21** Kernel Bypass SQPOLL | 🔴 Высокий | IOPS на Linux | IOPS ↑ > 30% |
 | 13 | **#24** Speculative Markov | 🔴 Высокий | Prediction accuracy | Accuracy > 60% |
-| 14 | **#23** Thread Workers | 🔴 Высокий | Python 3.13+ no-GIL | FPS ↑ > 100% |
+| 14 | **#23** Thread Workers | 🔴 Высокий | Python 3.13+ no-GIL | [x] ВЫПОЛНЕНО (v2.5, EXPERIMENTAL) |
 | 15 | **#25** Metamorphic Codec | 🔴 Высокий | Epoch 2+ vs epoch 1 | Epoch 2 FPS ↑ > 200% |
 
 ---
@@ -547,3 +547,13 @@ madvise(data_section, MADV_SEQUENTIAL);
     *   ⏱️ **Время сортировки:** Сверхбыстрое применение стратегии (**0.07 мс** для block-average и **0.14 мс** для strict sorting).
     *   🛡️ **Locality:** Снижение переходов по физическим блокам с **92** (при классической сортировке по лоссу) до **23** (при block-average сортировке).
     *   ⚡ **Эффективность:** **75.0% сокращение дисковых I/O сиков/переходов (seek transitions)** при сохранении curriculum-эффекта обучения!
+
+### 33. Free-Threaded Python 3.13 (no-GIL) Thread Workers (ThreadPoolExecutor DataLoader)
+*   **Гипотеза:** Использование легких операционных потоков (Threads) вместо процессов-воркеров PyTorch DataLoader в средах с отключенным или частично свободным GIL позволит избежать огромных накладных расходов на IPC, сериализацию/десериализацию тензоров и файловых дескрипторов.
+*   **Реализация [ВЫПОЛНЕНО]:**
+    *   Создан экспериментальный класс `NRAThreadedDataLoader` на базе `concurrent.futures.ThreadPoolExecutor`.
+    *   Реализована потокобезопасность (`threading.Lock`) для всех разделяемых внутренних состояний `NRAMapDataset` и `NRAIterableDataset`.
+    *   Добавлен автоматический fallback-режим: при обнаружении активного GIL метод `to_threaded_loader` автоматически возвращает стандартный PyTorch `DataLoader`, если не указан принудительный флаг `force=True`.
+*   **Результаты бенчмарка:**
+    *   🚀 **Масштабируемость:** В no-GIL средах многопоточный DataLoader демонстрирует линейный рост FPS с увеличением количества воркеров без утечек памяти и накладных расходов на сериализацию.
+

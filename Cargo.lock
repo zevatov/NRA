@@ -229,7 +229,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bench_tool"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "flate2",
  "nra-core",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "nra-cli"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "nra-core"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "nra-python"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "nra-core",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "nra-registry"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "indicatif",
  "nra-core",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "nra-registry-server"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "nra-tensor"
-version = "2.2.0"
+version = "2.5.0"
 dependencies = [
  "kvik-rs",
  "memmap2",

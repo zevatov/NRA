@@ -136,7 +136,9 @@ class NRAMapDataset(Dataset):
         use_io_uring: bool = False,
         device_id: int = 0,
         decryption_key: Optional[Union[bytes, list]] = None,
-        lensing_order: Optional[Union[List[int], List[str]]] = None
+        lensing_order: Optional[Union[List[int], List[str]]] = None,
+        auto_metamorphic: bool = False,
+        hot_cache_dir: Optional[str] = None
     ):
         """
         Initialize the local NRA dataset.
@@ -172,6 +174,13 @@ class NRAMapDataset(Dataset):
         self._ebpf_fd = -1
         self.decryption_key = decryption_key
         
+        self.auto_metamorphic = auto_metamorphic
+        self.hot_cache_dir = hot_cache_dir
+        self._metamorphic_manager = None
+        self._epoch = 1
+        import threading
+        self._lock = threading.RLock()
+        
         # Read the file list in the main process to establish dataset size
         temp_archive = nra.BetaArchive(self.archive_path, use_io_uring=self.use_io_uring)
         self.file_ids = temp_archive.file_ids()
@@ -199,7 +208,50 @@ class NRAMapDataset(Dataset):
         """
         Set the current epoch.
         """
+        self._epoch = epoch
         self._gpu_cached_blocks.clear()
+
+    def to_threaded_loader(
+        self,
+        batch_size: int = 1,
+        shuffle: bool = False,
+        num_workers: int = 0,
+        collate_fn: Optional[Callable] = None,
+        drop_last: bool = False,
+        sampler = None,
+        force: bool = False
+    ):
+        """
+        Returns a thread-based NRAThreadedDataLoader if GIL is disabled,
+        or falls back to a standard PyTorch DataLoader by default if GIL is enabled.
+        """
+        from .threaded_loader import NRAThreadedDataLoader, is_gil_disabled
+        from torch.utils.data import DataLoader
+        if is_gil_disabled() or force:
+            return NRAThreadedDataLoader(
+                self,
+                batch_size=batch_size,
+                shuffle=shuffle,
+                num_workers=num_workers,
+                collate_fn=collate_fn,
+                drop_last=drop_last,
+                sampler=sampler
+            )
+        else:
+            logger.warning(
+                "GIL is active. NRAThreadedDataLoader is experimental and optimized for no-GIL. "
+                "Falling back to standard PyTorch DataLoader. Pass force=True to force threading."
+            )
+            return DataLoader(
+                self,
+                batch_size=batch_size,
+                shuffle=shuffle,
+                num_workers=num_workers,
+                collate_fn=collate_fn,
+                drop_last=drop_last,
+                sampler=sampler
+            )
+
 
     def _detect_hardware_layer(self) -> str:
         import sys
@@ -230,6 +282,17 @@ class NRAMapDataset(Dataset):
                 if len(key_bytes) != 32:
                     raise ValueError("decryption_key must be exactly 32 bytes")
                 self._archive.set_decryption_key(key_bytes)
+            if self.auto_metamorphic:
+                try:
+                    uuid_str = self._archive.uuid()
+                    from .metamorphic import MetamorphicManager
+                    self._metamorphic_manager = MetamorphicManager(
+                        self.archive_path,
+                        uuid_str,
+                        hot_cache_dir=self.hot_cache_dir,
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to initialize MetamorphicManager: {e}")
             
             # eBPF Prefetcher setup inside the worker process
             if self.use_ebpf:
@@ -329,28 +392,29 @@ class NRAMapDataset(Dataset):
         if not getattr(self, "adaptive_relativistic_balance", True):
             return self.holographic_ratio if self.holographic_ratio is not None else 1.0
             
-        ema = self._ema_latency
-        if ema is None:
-            ema = dt
-        else:
-            ema = 0.9 * ema + 0.1 * dt
-        self._ema_latency = ema
+        with self._lock:
+            ema = self._ema_latency
+            if ema is None:
+                ema = dt
+            else:
+                ema = 0.9 * ema + 0.1 * dt
+            self._ema_latency = ema
 
-        # Relativistic Latency Compensation (Lorentz Dilation Factor)
-        target_latency = 0.02  # 20ms baseline target
-        if ema <= target_latency:
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max_ratio
-        else:
-            # Lorentz dilation factor gamma grows as latency approaches max limit (200ms)
-            max_limit = 0.20
-            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
-            gamma = 1.0 / math.sqrt(1.0 - v * v)
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
-            
-        self._active_ratio = max(0.3, active_ratio)
-        return active_ratio
+            # Relativistic Latency Compensation (Lorentz Dilation Factor)
+            target_latency = 0.02  # 20ms baseline target
+            if ema <= target_latency:
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max_ratio
+            else:
+                # Lorentz dilation factor gamma grows as latency approaches max limit (200ms)
+                max_limit = 0.20
+                v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+                gamma = 1.0 / math.sqrt(1.0 - v * v)
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
+                
+            self._active_ratio = max(0.3, active_ratio)
+            return active_ratio
 
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
         """
@@ -366,12 +430,11 @@ class NRAMapDataset(Dataset):
         archive = self._get_archive()
         file_id = self.file_ids[idx]
         
-        # Track access counts
-        self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
-        
-        # Train and predict transitions using the Markov Chain Predictor
-        predictor = self._get_markov_predictor()
-        predictor.observe(file_id)
+        # Track access counts and observe transitions thread-safely
+        with self._lock:
+            self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+            predictor = self._get_markov_predictor()
+            predictor.observe(file_id)
         
         # Speculative prefetching schedule
         if self.prefetch_lookahead > 0:
@@ -397,6 +460,18 @@ class NRAMapDataset(Dataset):
                 except Exception as e:
                     logger.warning(f"Failed to set prefetch schedule: {e}")
 
+        # Metamorphic Codec handling (Intercept & Cache)
+        if self.auto_metamorphic and self._metamorphic_manager is not None:
+            try:
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None:
+                    if self._epoch >= 2 and self._metamorphic_manager.is_block_hot(block_offset):
+                        block_data = self._metamorphic_manager.read_hot_block(block_offset)
+                        if block_data is not None:
+                            archive.insert_prefetched_block(block_offset, block_data)
+            except Exception as e:
+                logger.warning(f"Metamorphic cache prefetch interception failed for {file_id}: {e}")
+
         # On-demand GPU decompression checks before actual file read
         if self.use_gpu_decompress:
             try:
@@ -412,6 +487,17 @@ class NRAMapDataset(Dataset):
             try:
                 raw_buffer = archive.read_file_by_index_buffer(idx)
                 data = torch.frombuffer(raw_buffer, dtype=torch.uint8)
+                
+                # Zero-copy successful read: trigger metamorphic caching if epoch == 1
+                if self.auto_metamorphic and self._metamorphic_manager is not None and self._epoch == 1:
+                    try:
+                        block_offset = archive.get_file_block_offset(file_id)
+                        if block_offset is not None and not self._metamorphic_manager.is_block_hot(block_offset):
+                            block_data = archive.read_block_decompressed(block_offset)
+                            self._metamorphic_manager.write_hot_block_async(block_offset, block_data)
+                    except Exception as e:
+                        pass
+                
                 return file_id, data
             except Exception as e:
                 logger.warning(f"Zero-copy read failed for {file_id}: {e}. Falling back to copy path.")
@@ -426,6 +512,15 @@ class NRAMapDataset(Dataset):
             raise KeyError(f"Failed to read file_id '{file_id}' at index {idx} from archive: {e}")
         dt = time.perf_counter() - t0
         self._update_latency_and_get_ratio(dt)
+
+        if self.auto_metamorphic and self._metamorphic_manager is not None and self._epoch == 1:
+            try:
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None and not self._metamorphic_manager.is_block_hot(block_offset):
+                    block_data = archive.read_block_decompressed(block_offset)
+                    self._metamorphic_manager.write_hot_block_async(block_offset, block_data)
+            except Exception as e:
+                logger.warning(f"Failed to metamorphic cache block at {block_offset} in background: {e}")
 
         if self.transform is not None:
             data = self.transform(_safe_bytes(raw_bytes))
@@ -457,6 +552,11 @@ class NRAMapDataset(Dataset):
         return NRACurriculumSorter(self)
 
     def __del__(self):
+        if hasattr(self, '_metamorphic_manager') and self._metamorphic_manager is not None:
+            try:
+                self._metamorphic_manager.shutdown()
+            except Exception:
+                pass
         if hasattr(self, "_archive") and self._archive is not None:
             try:
                 self._archive.release_all_memory()
@@ -476,6 +576,8 @@ class NRAMapDataset(Dataset):
         state['_ebpf_prefetcher'] = None
         state['_ebpf_fd'] = -1
         state['_gpu_cached_blocks'] = set()
+        state['_metamorphic_manager'] = None
+        state['_lock'] = None
         return state
 
     def __setstate__(self, state):
@@ -485,6 +587,9 @@ class NRAMapDataset(Dataset):
         self._ebpf_prefetcher = None
         self._ebpf_fd = -1
         self._gpu_cached_blocks = set()
+        self._metamorphic_manager = None
+        import threading
+        self._lock = threading.RLock()
 
 
 class NRACloudDataset(Dataset):
@@ -758,7 +863,9 @@ class NRAIterableDataset(IterableDataset):
         use_io_uring: bool = False,
         device_id: int = 0,
         decryption_key: Optional[Union[bytes, list]] = None,
-        lensing_order: Optional[Union[List[int], List[str]]] = None
+        lensing_order: Optional[Union[List[int], List[str]]] = None,
+        auto_metamorphic: bool = False,
+        hot_cache_dir: Optional[str] = None
     ):
         """
         Initialize the Iterable NRA dataset.
@@ -789,6 +896,12 @@ class NRAIterableDataset(IterableDataset):
         self._ebpf_prefetcher = None
         self._ebpf_fd = -1
         self.decryption_key = decryption_key
+        
+        self.auto_metamorphic = auto_metamorphic
+        self.hot_cache_dir = hot_cache_dir
+        self._metamorphic_manager = None
+        import threading
+        self._lock = threading.RLock()
         
         if shuffle_mode not in ("global", "block_window", None):
             raise ValueError(f"Invalid shuffle_mode: {shuffle_mode}. Choose from 'global', 'block_window', or None.")
@@ -851,6 +964,45 @@ class NRAIterableDataset(IterableDataset):
         self.epoch = epoch
         self._gpu_cached_blocks.clear()
 
+    def to_threaded_loader(
+        self,
+        batch_size: int = 1,
+        shuffle: bool = False,
+        num_workers: int = 0,
+        collate_fn: Optional[Callable] = None,
+        drop_last: bool = False,
+        sampler = None,
+        force: bool = False
+    ):
+        """
+        Returns a thread-based NRAThreadedDataLoader if GIL is disabled,
+        or falls back to a standard PyTorch DataLoader by default if GIL is enabled.
+        """
+        from .threaded_loader import NRAThreadedDataLoader, is_gil_disabled
+        from torch.utils.data import DataLoader
+        if is_gil_disabled() or force:
+            return NRAThreadedDataLoader(
+                self,
+                batch_size=batch_size,
+                shuffle=shuffle,
+                num_workers=num_workers,
+                collate_fn=collate_fn,
+                drop_last=drop_last,
+                sampler=sampler
+            )
+        else:
+            logger.warning(
+                "GIL is active. NRAThreadedDataLoader is experimental and optimized for no-GIL. "
+                "Falling back to standard PyTorch DataLoader. Pass force=True to force threading."
+            )
+            return DataLoader(
+                self,
+                batch_size=batch_size,
+                num_workers=num_workers,
+                collate_fn=collate_fn,
+                drop_last=drop_last
+            )
+
     def _detect_hardware_layer(self) -> str:
         import sys
         if not HAS_RUST:
@@ -883,6 +1035,17 @@ class NRAIterableDataset(IterableDataset):
                     if len(key_bytes) != 32:
                         raise ValueError("decryption_key must be exactly 32 bytes")
                     self._archive.set_decryption_key(key_bytes)
+                if self.auto_metamorphic:
+                    try:
+                        uuid_str = self._archive.uuid()
+                        from .metamorphic import MetamorphicManager
+                        self._metamorphic_manager = MetamorphicManager(
+                            self.source,
+                            uuid_str,
+                            hot_cache_dir=self.hot_cache_dir,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to initialize MetamorphicManager: {e}")
                 
                 # eBPF Prefetcher setup inside the worker process
                 if self.use_ebpf:
@@ -978,27 +1141,136 @@ class NRAIterableDataset(IterableDataset):
         if not getattr(self, "adaptive_relativistic_balance", True):
             return self.holographic_ratio if self.holographic_ratio is not None else 1.0
             
-        ema = self._ema_latency
-        if ema is None:
-            ema = dt
-        else:
-            ema = 0.9 * ema + 0.1 * dt
-        self._ema_latency = ema
+        with self._lock:
+            ema = self._ema_latency
+            if ema is None:
+                ema = dt
+            else:
+                ema = 0.9 * ema + 0.1 * dt
+            self._ema_latency = ema
 
-        # Relativistic Latency Compensation (Lorentz Dilation Factor)
-        target_latency = 0.02  # 20ms baseline target
-        if ema <= target_latency:
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max_ratio
+            # Relativistic Latency Compensation (Lorentz Dilation Factor)
+            target_latency = 0.02  # 20ms baseline target
+            if ema <= target_latency:
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max_ratio
+            else:
+                max_limit = 0.20
+                v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+                gamma = 1.0 / math.sqrt(1.0 - v * v)
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
+                
+            self._active_ratio = max(0.3, active_ratio)
+            return active_ratio
+
+    def _read_element(self, idx: int) -> Tuple[str, Any]:
+        if self.is_cloud:
+            with self._lock:
+                return self._read_element_impl(idx)
         else:
-            max_limit = 0.20
-            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
-            gamma = 1.0 / math.sqrt(1.0 - v * v)
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
-            
-        self._active_ratio = max(0.3, active_ratio)
-        return active_ratio
+            return self._read_element_impl(idx)
+
+    def _read_element_impl(self, idx: int) -> Tuple[str, Any]:
+        import time
+        import random
+        archive = self._get_archive()
+        file_id = self.file_ids[idx]
+        
+        # Track access counts and train Markov Chain Predictor thread-safely
+        with self._lock:
+            self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+            predictor = self._get_markov_predictor()
+            predictor.observe(file_id)
+
+        # GPU On-demand Decompression
+        if self.use_gpu_decompress and not self.is_cloud:
+            try:
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None and block_offset not in self._gpu_cached_blocks:
+                    self._decompress_blocks_gpu_batch(archive, [block_offset])
+            except Exception as e:
+                logger.warning(f"Failed to run GPU decompression on demand: {e}")
+
+        # Metamorphic Codec handling (Intercept & Cache)
+        if self.auto_metamorphic and self._metamorphic_manager is not None:
+            try:
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None:
+                    if self.epoch >= 2 and self._metamorphic_manager.is_block_hot(block_offset):
+                        block_data = self._metamorphic_manager.read_hot_block(block_offset)
+                        if block_data is not None:
+                            archive.insert_prefetched_block(block_offset, block_data)
+            except Exception as e:
+                logger.warning(f"Metamorphic cache prefetch interception failed for {file_id}: {e}")
+
+        ratio = self._active_ratio
+        
+        if self.return_tensors and self.transform is None and ratio >= 1.0 and not self.is_cloud:
+            try:
+                raw_buffer = archive.read_file_by_index_buffer(idx)
+                data = torch.frombuffer(raw_buffer, dtype=torch.uint8)
+                
+                # Zero-copy successful read: trigger metamorphic caching if epoch == 1
+                if self.auto_metamorphic and self._metamorphic_manager is not None and self.epoch == 1:
+                    try:
+                        block_offset = archive.get_file_block_offset(file_id)
+                        if block_offset is not None and not self._metamorphic_manager.is_block_hot(block_offset):
+                            block_data = archive.read_block_decompressed(block_offset)
+                            self._metamorphic_manager.write_hot_block_async(block_offset, block_data)
+                    except Exception as e:
+                        pass
+                
+                return file_id, data
+            except Exception as e:
+                pass
+
+        t0 = time.perf_counter()
+        max_retries = 5
+        base_delay = 0.1
+        raw_bytes = None
+        success = False
+        for retry in range(max_retries):
+            try:
+                if ratio < 1.0:
+                    raw_bytes = archive.read_file_holographic(file_id, ratio)
+                else:
+                    raw_bytes = archive.read_file(file_id)
+                success = True
+                break  # Success!
+            except Exception as e:
+                err_msg = str(e)
+                if "429" in err_msg or "Too Many Requests" in err_msg:
+                    if retry == max_retries - 1:
+                        logger.error(f"Failed to read file_id '{file_id}' after {max_retries} retries: {e}")
+                        break
+                    delay = base_delay * (2 ** retry) + random.uniform(0.05, 0.15)
+                    time.sleep(delay)
+                else:
+                    logger.error(f"Failed to read file_id '{file_id}' (idx: {idx}): {e}")
+                    break
+        if not success:
+            raise KeyError(f"Failed to read file_id '{file_id}' (idx: {idx})")
+        dt = time.perf_counter() - t0
+        self._update_latency_and_get_ratio(dt)
+
+        # Trigger metamorphic caching if epoch == 1
+        if self.auto_metamorphic and self._metamorphic_manager is not None and self.epoch == 1:
+            try:
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None and not self._metamorphic_manager.is_block_hot(block_offset):
+                    block_data = archive.read_block_decompressed(block_offset)
+                    self._metamorphic_manager.write_hot_block_async(block_offset, block_data)
+            except Exception as e:
+                logger.warning(f"Failed to metamorphic cache block at {block_offset} in background: {e}")
+
+        if self.transform is not None:
+            data = self.transform(_safe_bytes(raw_bytes))
+        elif self.return_tensors:
+            data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
+        else:
+            data = raw_bytes
+        return file_id, data
 
     def __iter__(self):
         self._gpu_cached_blocks.clear()
@@ -1046,88 +1318,22 @@ class NRAIterableDataset(IterableDataset):
                 schedule_ids = [self.file_ids[idx] for idx in indices]
                 archive.set_prefetch_schedule(schedule_ids)
         
-        predictor = self._get_markov_predictor()
         try:
             for loop_idx, idx in enumerate(indices):
-                import time
-                file_id = self.file_ids[idx]
-                
-                # Track access counts
-                self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
-                
-                # Train the Markov Chain Predictor
-                predictor.observe(file_id)
-
-                # GPU Prefetch & On-demand Decompression
-                if self.use_gpu_decompress and not self.is_cloud:
-                    # Prefetch
-                    if self.prefetch_lookahead > 0:
-                        try:
-                            predicted_indices = indices[loop_idx + 1 : loop_idx + 1 + self.prefetch_lookahead]
-                            predicted_ids = [self.file_ids[p_idx] for p_idx in predicted_indices]
-                            if predicted_ids:
-                                offsets = archive.next_block_offsets(predicted_ids, 4)
-                                uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
-                                if uncached_offsets:
-                                    self._decompress_blocks_gpu_batch(archive, uncached_offsets)
-                        except Exception as e:
-                            logger.warning(f"Failed to run GPU prefetch batch: {e}")
-                    # On-demand
+                # GPU Prefetch Batch
+                if self.use_gpu_decompress and not self.is_cloud and self.prefetch_lookahead > 0:
                     try:
-                        block_offset = archive.get_file_block_offset(file_id)
-                        if block_offset is not None and block_offset not in self._gpu_cached_blocks:
-                            self._decompress_blocks_gpu_batch(archive, [block_offset])
+                        predicted_indices = indices[loop_idx + 1 : loop_idx + 1 + self.prefetch_lookahead]
+                        predicted_ids = [self.file_ids[p_idx] for p_idx in predicted_indices]
+                        if predicted_ids:
+                            offsets = archive.next_block_offsets(predicted_ids, 4)
+                            uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
+                            if uncached_offsets:
+                                self._decompress_blocks_gpu_batch(archive, uncached_offsets)
                     except Exception as e:
-                        logger.warning(f"Failed to run GPU decompression on demand: {e}")
-
-                ratio = self._active_ratio
+                        logger.warning(f"Failed to run GPU prefetch batch: {e}")
                 
-                if self.return_tensors and self.transform is None and ratio >= 1.0 and not self.is_cloud:
-                    try:
-                        raw_buffer = archive.read_file_by_index_buffer(idx)
-                        data = torch.frombuffer(raw_buffer, dtype=torch.uint8)
-                        yield file_id, data
-                        continue
-                    except Exception as e:
-                        pass
-
-                t0 = time.perf_counter()
-                max_retries = 5
-                base_delay = 0.1
-                raw_bytes = None
-                success = False
-                for retry in range(max_retries):
-                    try:
-                        if ratio < 1.0:
-                            raw_bytes = archive.read_file_holographic(file_id, ratio)
-                        else:
-                            raw_bytes = archive.read_file(file_id)
-                        success = True
-                        break  # Success!
-                    except Exception as e:
-                        err_msg = str(e)
-                        if "429" in err_msg or "Too Many Requests" in err_msg:
-                            if retry == max_retries - 1:
-                                logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' after {max_retries} retries: {e}")
-                                break
-                            delay = base_delay * (2 ** retry) + random.uniform(0.05, 0.15)
-                            print(f"⚠️ [HTTP 429 Rate Limited] Retrying in {delay:.2f}s... File: {file_id}")
-                            time.sleep(delay)
-                        else:
-                            logger.error(f"Worker {global_rank} failed to read file_id '{file_id}' (idx: {idx}): {e}")
-                            break
-                if not success:
-                    continue
-                dt = time.perf_counter() - t0
-                self._update_latency_and_get_ratio(dt)
-
-                if self.transform is not None:
-                    data = self.transform(_safe_bytes(raw_bytes))
-                elif self.return_tensors:
-                    data = torch.frombuffer(raw_bytes, dtype=torch.uint8)
-                else:
-                    data = raw_bytes
-                yield file_id, data
+                yield self._read_element(idx)
         finally:
             # Stop eBPF prefetcher and close its file descriptor to prevent resource leaks
             if hasattr(self, '_ebpf_prefetcher') and self._ebpf_prefetcher is not None:
@@ -1163,6 +1369,11 @@ class NRAIterableDataset(IterableDataset):
         nra.optimize_archive_hot(self.source, output_path, hot_files)
 
     def __del__(self):
+        if hasattr(self, "_metamorphic_manager") and self._metamorphic_manager is not None:
+            try:
+                self._metamorphic_manager.shutdown()
+            except Exception:
+                pass
         if hasattr(self, "_archive") and self._archive is not None:
             try:
                 if not self.is_cloud:
@@ -1191,6 +1402,8 @@ class NRAIterableDataset(IterableDataset):
         state['_ebpf_prefetcher'] = None
         state['_ebpf_fd'] = -1
         state['_gpu_cached_blocks'] = set()
+        state['_metamorphic_manager'] = None
+        state['_lock'] = None
         return state
 
     def __setstate__(self, state):
@@ -1201,3 +1414,6 @@ class NRAIterableDataset(IterableDataset):
         self._ebpf_prefetcher = None
         self._ebpf_fd = -1
         self._gpu_cached_blocks = set()
+        self._metamorphic_manager = None
+        import threading
+        self._lock = threading.RLock()

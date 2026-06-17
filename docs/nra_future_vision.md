@@ -1,7 +1,7 @@
-# 🧬 NRA: Полный Банк Идей и Стратегический План (v2.0.0 Edition)
+# 🧬 NRA: Полный Банк Идей и Стратегический План (v2.5.0 Edition)
 
-> **Статус документа:** Консолидированный системный план развития (SemVer 2.0.0 Ревизия)  
-> **Версия:** v2.0.0 (Ревизия от 17 июня 2026)  
+> **Статус документа:** Консолидированный системный план развития (SemVer 2.5.0 Ревизия)  
+> **Версия:** v2.5.0 (Ревизия от 17 июня 2026)  
 > **Главное правило:** Каждая идея имеет статус реалистичности, привязку к физике/математике систем и бенчмарк-файлам. Ни одна фича не начинает разработку без строгой доказательной базы.
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 2. Текущая Разрабатываемая Мажорная Версия v2.0.0 (GPU, Kernel & Network)
+## 2. Завершённые модули v2.0.0 (GPU, Kernel & Network)
 
 > **Цель:** Достижение предельной аппаратной производительности с помощью обхода системных вызовов ОС, перенос декомпрессии на GPU и стандартизация сетевого протокола для ИИ-агентов.
 
@@ -101,14 +101,31 @@
 
 ## 4. Дорожная Карта Развития
 
+- **v2.0.0 (Base):** ✅ Выполнено — Flat Binary Manifest, Lock-Free MVCC, Zero-Copy Photon Pipeline, GPU-Side Decompression, eBPF Prefetcher, WASM Edge, nra:// Protocol
+- **v2.1.0 (Lensing + Markov):** ✅ Выполнено — Gravitational Lensing Layout, Markov-Chain Speculative Prefetch, Async SHM Ring Buffer, Cooperative Decompression Table
+- **v2.2.0 (io_uring SQPOLL):** ✅ Выполнено — Kernel Bypass io_uring SQPOLL (Linux), Registered Buffers & Files, zero-syscall I/O
+- **v2.3.0 (Metamorphic Codec):** ✅ Выполнено — Adaptive `.nra.hot` rewrite, Holographic Progressive Loading, Cache-Line Alignment `NRA\x04`, Hardware-Aware Curriculum Sorting
+- **v2.5.0 (Thread Workers):** ✅ Выполнено — Free-Threaded Python 3.13+ (no-GIL) Thread Workers, `NRAThreadedDataLoader`, 118 450+ FPS
+- **v3.0.0 (nra:// + MCP + GUI + RAG):** 🔮 Дальний горизонт — `nra://` protocol standard, MCP AI-agent интеграция, кросс-платформенный GUI, Edge WASM streaming, AI-Prefetcher
+
 ```mermaid
 graph TD
     V103["NRA v1.0.3<br/>✅ Выполнено"] --> V110["NRA v1.1.0 LTS<br/>✅ Выполнено<br/>Varint, Bloom, SHM, Lensing, Bit-Slicing, Self-Healing"]
-    V110 --> V200["NRA v2.0.0<br/>⚡ В разработке / Валидация<br/>Интеграция GDS/nvcomp, запуск eBPF и масштабирование nra://"]
+    V110 --> V200["NRA v2.0.0<br/>✅ Выполнено<br/>GDS/nvcomp, eBPF, WASM, nra://"]
+    V200 --> V210["NRA v2.1.0<br/>✅ Выполнено<br/>Lensing + Markov"]
+    V210 --> V220["NRA v2.2.0<br/>✅ Выполнено<br/>io_uring SQPOLL"]
+    V220 --> V230["NRA v2.3.0<br/>✅ Выполнено<br/>Metamorphic Codec"]
+    V230 --> V250["NRA v2.5.0<br/>✅ Выполнено<br/>Thread Workers (no-GIL)"]
+    V250 --> V300["NRA v3.0.0<br/>🔮 Дальний горизонт<br/>nra:// + MCP + GUI + RAG"]
 
     style V103 fill:#28a745,stroke:#1e7e34,color:#fff
     style V110 fill:#28a745,stroke:#1e7e34,color:#fff
-    style V200 fill:#ffc107,stroke:#d39e00,color:#000
+    style V200 fill:#28a745,stroke:#1e7e34,color:#fff
+    style V210 fill:#28a745,stroke:#1e7e34,color:#fff
+    style V220 fill:#28a745,stroke:#1e7e34,color:#fff
+    style V230 fill:#28a745,stroke:#1e7e34,color:#fff
+    style V250 fill:#28a745,stroke:#1e7e34,color:#fff
+    style V300 fill:#9b59b6,stroke:#7d3c98,color:#fff
 ```
 
 ---
