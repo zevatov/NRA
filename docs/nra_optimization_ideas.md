@@ -59,7 +59,7 @@
 | 18 | **LZ4 Hot-Swap** | Формула 1 (смена шин по погоде) | Decompress **+300-500%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 19 | **Uncompressed Hot Tier** | Термодинамика (энтропийный предел) | Throughput **+100-200%** | `[x] ВЫПОЛНЕНО (v2.1)` |
 | 20 | **Mycelium Network Workers** | Микология (микоризные сети) | CPU **-50-60%**, decompress **-75%** | `[x] ВЫПОЛНЕНО (v2.1)` |
-| 21 | **Kernel Bypass io_uring SQPOLL** | DPDK (kernel bypass) | I/O syscalls **→ 0**, IOPS **+30-50%** | `[ ] НЕ НАЧАТО` |
+| 21 | **Kernel Bypass io_uring SQPOLL** | DPDK (kernel bypass) | I/O syscalls **→ 0**, IOPS **+30-50%** | `[x] ВЫПОЛНЕНО (v2.2)` |
 | 22 | **Phase Transition Compression** | Термодинамика (фазовые переходы) | Pack speed **+20-40%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 23 | **Thread-Based Workers** | Meta SPDL / Колония муравьёв | Throughput **+100-200%** | `[ ] НЕ НАЧАТО` |
 | 24 | **Speculative Markov Chain** | CPU спекулятивное выполнение | Shuffle hit rate **+40-70%** | `[x] ВЫПОЛНЕНО (v2.0)` |

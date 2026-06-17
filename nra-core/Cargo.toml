@@ -11,6 +11,7 @@ fuse = ["dep:fuser"]
 gds = []
 ebpf = ["dep:libbpf-rs"]
 cuda = []
+sqpoll = ["dep:io-uring"]
 
 [dependencies]
 zstd.workspace = true
@@ -37,6 +38,7 @@ ed25519-dalek = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rio = "0.9"
 libbpf-rs = { version = "0.23", optional = true }
+io-uring = { version = "0.7", optional = true }
 
 [dev-dependencies]
 tempfile = "3.10.1"

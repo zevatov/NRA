@@ -21,7 +21,7 @@ graph LR
     style V2 fill:#f59e0b
     style V201 fill:#22c55e
     style V210 fill:#22c55e
-    style V220 fill:#3b82f6
+    style V220 fill:#22c55e
     style V230 fill:#3b82f6
     style V250 fill:#8b5cf6
     style V300 fill:#ef4444
@@ -30,9 +30,9 @@ graph LR
 | Git tag | Cargo version | Ветка | Описание |
 |---------|--------------|-------|----------|
 | `v2.0.0` | 2.0.0 | `dev-2.0.0` | Текущая (eBPF + GPU) |
-| `v2.0.1` | 2.0.1 | `dev-2.0.0` | Стабилизация: багфиксы + тесты |
-| `v2.1.0` | 2.1.0 | `dev-2.0.0` | Lensing + Markov интеграция |
-| `v2.2.0` | 2.2.0 | `dev-2.0.0` | io_uring SQPOLL |
+| `v2.0.1` | 2.0.1 | `dev-2.0.0` | Стабилизация: багфиксы + тесты [ВЫПОЛНЕНО] |
+| `v2.1.0` | 2.1.0 | `dev-2.0.0` | Lensing + Markov интеграция [ВЫПОЛНЕНО] |
+| `v2.2.0` | 2.2.0 | `dev-2.0.0` | io_uring SQPOLL [ВЫПОЛНЕНО] |
 | `v2.3.0` | 2.3.0 | `dev-2.0.0` | Metamorphic Codec (hybrid lazy) |
 | `v2.5.0` | 2.5.0 | `dev-2.0.0` | Thread Workers (experimental) |
 | `v3.0.0` | 3.0.0 | `dev-3.0.0` | nra:// + MCP + GUI + RAG |
@@ -177,7 +177,7 @@ graph LR
 
 ---
 
-## 🔵 ФАЗА 3: v2.2.0 — «io_uring SQPOLL»
+## 🔵 ФАЗА 3: v2.2.0 — «io_uring SQPOLL» [ВЫПОЛНЕНО]
 
 > **Цель:** Активировать SQPOLL + Registered Buffers в существующем io_uring_reader.rs.  
 > **Исполнитель:** Gemini 2.5 Flash High  

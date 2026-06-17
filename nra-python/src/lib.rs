@@ -142,8 +142,10 @@ pub struct BetaArchive {
 #[pymethods]
 impl BetaArchive {
     #[new]
-    pub fn new(path: &str) -> PyResult<Self> {
-        let reader = BetaReader::open(path)
+    #[pyo3(signature = (path, use_io_uring = None))]
+    pub fn new(path: &str, use_io_uring: Option<bool>) -> PyResult<Self> {
+        let use_io_uring_val = use_io_uring.unwrap_or(false);
+        let reader = BetaReader::open_with_options(path, use_io_uring_val)
             .map_err(|e| PyIOError::new_err(format!("Failed to open BETA archive: {}", e)))?;
         Ok(Self {
             inner: Arc::new(reader),

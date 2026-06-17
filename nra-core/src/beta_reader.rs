@@ -151,6 +151,7 @@ pub struct BetaReader {
     vector_index: std::sync::RwLock<Option<crate::vector_index::VectorIndex>>,
     #[allow(dead_code)]
     ebpf_prefetcher: std::sync::Mutex<Option<crate::ebpf_prefetcher::EbpfPrefetcher>>,
+    io_uring_reader: Option<crate::io_uring_reader::IoUringReader>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -162,6 +163,14 @@ thread_local! {
 }
 
 impl BetaReader {
+    pub fn open_with_options<P: AsRef<Path>>(path: P, use_io_uring: bool) -> io::Result<Self> {
+        let mut reader = Self::open(&path)?;
+        if use_io_uring {
+            reader.io_uring_reader = crate::io_uring_reader::IoUringReader::open_with_sqpoll(path, None).ok();
+        }
+        Ok(reader)
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let mut file = File::open(path.as_ref())?;
 
@@ -379,6 +388,7 @@ impl BetaReader {
             ai_prefetcher: std::sync::Mutex::new(RiemannianSemanticPrefetcher::new()),
             vector_index: std::sync::RwLock::new(None),
             ebpf_prefetcher: std::sync::Mutex::new(None),
+            io_uring_reader: None,
         };
 
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -959,9 +969,21 @@ impl BetaReader {
                 "Block read past end of file",
             ));
         }
-        let buf = &self.mmap[block_offset as usize..end_offset];
+        // If io_uring reader is available, use it to read block data synchronously
+        // instead of slicing mmap directly, to bypass mmap page faults.
+        let buf = if let Some(ref reader) = self.io_uring_reader {
+            match reader.read_at_sync(block_offset, compressed_size) {
+                Ok(data) => std::borrow::Cow::Owned(data),
+                Err(e) => {
+                    eprintln!("⚠️ io_uring read failed at offset {}: {}. Falling back to mmap.", block_offset, e);
+                    std::borrow::Cow::Borrowed(&self.mmap[block_offset as usize..end_offset])
+                }
+            }
+        } else {
+            std::borrow::Cow::Borrowed(&self.mmap[block_offset as usize..end_offset])
+        };
 
-        let computed_crc = calc_crc32(buf);
+        let computed_crc = calc_crc32(&buf);
         if computed_crc != expected_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -983,11 +1005,11 @@ impl BetaReader {
             })?;
             DECRYPT_BUFFER.with(|cell| {
                 let mut cell_buf = cell.borrow_mut();
-                crypto::decrypt_block_inplace(buf, &key, &mut *cell_buf)?;
+                crypto::decrypt_block_inplace(&buf, &key, &mut *cell_buf)?;
                 codec::decompress(&*cell_buf, self.dictionary.as_deref())
             })?
         } else {
-            codec::decompress(buf, self.dictionary.as_deref())?
+            codec::decompress(&buf, self.dictionary.as_deref())?
         };
 
         let block = Arc::new(decompressed);

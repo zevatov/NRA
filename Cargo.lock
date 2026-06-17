@@ -229,7 +229,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bench_tool"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "nra-core",
@@ -1291,6 +1291,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d09b98f7eace8982db770e4408e7470b028ce513ac28fecdc6bf4c30fe92b62"
+dependencies = [
+ "bitflags 2.11.1",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1581,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "nra-cli"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1600,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "nra-core"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1611,6 +1622,7 @@ dependencies = [
  "ed25519-dalek",
  "fastcdc",
  "fuser",
+ "io-uring",
  "libbpf-rs",
  "libc",
  "lz4_flex",
@@ -1631,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "nra-python"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "nra-core",
@@ -1643,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "nra-registry"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "indicatif",
  "nra-core",
@@ -1655,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "nra-registry-server"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1671,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "nra-tensor"
-version = "2.0.1"
+version = "2.2.0"
 dependencies = [
  "kvik-rs",
  "memmap2",

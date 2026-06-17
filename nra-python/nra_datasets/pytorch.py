@@ -133,6 +133,7 @@ class NRAMapDataset(Dataset):
         prefetch_lookahead: int = 16,
         use_gpu_decompress: bool = False,
         use_ebpf: bool = False,
+        use_io_uring: bool = False,
         device_id: int = 0,
         decryption_key: Optional[Union[bytes, list]] = None,
         lensing_order: Optional[Union[List[int], List[str]]] = None
@@ -164,6 +165,7 @@ class NRAMapDataset(Dataset):
         
         self.use_gpu_decompress = use_gpu_decompress
         self.use_ebpf = use_ebpf
+        self.use_io_uring = use_io_uring
         self.device_id = device_id
         self._gpu_cached_blocks = set()
         self._ebpf_prefetcher = None
@@ -171,7 +173,7 @@ class NRAMapDataset(Dataset):
         self.decryption_key = decryption_key
         
         # Read the file list in the main process to establish dataset size
-        temp_archive = nra.BetaArchive(self.archive_path)
+        temp_archive = nra.BetaArchive(self.archive_path, use_io_uring=self.use_io_uring)
         self.file_ids = temp_archive.file_ids()
         self._archive = None  # Process-local cache
         self._markov_predictor = None
@@ -222,7 +224,7 @@ class NRAMapDataset(Dataset):
     def _get_archive(self) -> nra.BetaArchive:
         """Process-safe archive accessor (lazy initialization)."""
         if self._archive is None:
-            self._archive = nra.BetaArchive(self.archive_path)
+            self._archive = nra.BetaArchive(self.archive_path, use_io_uring=self.use_io_uring)
             if self.decryption_key is not None:
                 key_bytes = list(self.decryption_key)
                 if len(key_bytes) != 32:
@@ -753,6 +755,7 @@ class NRAIterableDataset(IterableDataset):
         adaptive_relativistic_balance: bool = True,
         use_gpu_decompress: bool = False,
         use_ebpf: bool = False,
+        use_io_uring: bool = False,
         device_id: int = 0,
         decryption_key: Optional[Union[bytes, list]] = None,
         lensing_order: Optional[Union[List[int], List[str]]] = None
@@ -780,6 +783,7 @@ class NRAIterableDataset(IterableDataset):
         
         self.use_gpu_decompress = use_gpu_decompress
         self.use_ebpf = use_ebpf
+        self.use_io_uring = use_io_uring
         self.device_id = device_id
         self._gpu_cached_blocks = set()
         self._ebpf_prefetcher = None
@@ -808,7 +812,7 @@ class NRAIterableDataset(IterableDataset):
         if self.is_cloud:
             temp_archive = nra.CloudArchive(source)
         else:
-            temp_archive = nra.BetaArchive(source)
+            temp_archive = nra.BetaArchive(source, use_io_uring=self.use_io_uring)
             
         self.file_ids = temp_archive.file_ids()
         self._archive = None
@@ -873,7 +877,7 @@ class NRAIterableDataset(IterableDataset):
             if self.is_cloud:
                 self._archive = nra.CloudArchive(self.source)
             else:
-                self._archive = nra.BetaArchive(self.source)
+                self._archive = nra.BetaArchive(self.source, use_io_uring=self.use_io_uring)
                 if self.decryption_key is not None:
                     key_bytes = list(self.decryption_key)
                     if len(key_bytes) != 32:
