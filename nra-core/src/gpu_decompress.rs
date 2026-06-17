@@ -35,6 +35,8 @@ extern "C" {
         nonces: *const u8,
         tags: *const u8,
     ) -> i32;
+
+    fn cudaDeviceSynchronize() -> i32;
 }
 
 /// Perform batch decompression and decryption on GPU VRAM, falling back to parallel CPU implementation on other targets/configurations.
@@ -56,6 +58,11 @@ pub fn decompress_batch_gpu(
         println!("🚀 [GPU Decompress] Processing batch of {} blocks in GPU VRAM (device {})", batch_size, _device_id);
         
         // 1. If decryption is needed, run the custom CUDA decrypt kernel in-place on the compressed data in VRAM
+        // NOTE: In the current Python integration, compressed_ptrs come from
+        // `torch.frombuffer(bytearray(comp_data)).data_ptr()`, which are HOST-side
+        // CPU pointers. The nonce/tag extraction below reads from host memory,
+        // which is correct for this pattern. If these were actual GPU device pointers,
+        // we would need cudaMemcpy instead.
         if let Some(key) = decryption_key {
             let mut nonces = Vec::with_capacity(batch_size * 12);
             let mut tags = Vec::with_capacity(batch_size * 16);
@@ -78,8 +85,12 @@ pub fn decompress_batch_gpu(
             }
 
             unsafe {
+                // Cast compressed_ptrs to mutable for in-place decrypt.
+                // SAFETY: The caller ensures these are writable buffers (bytearray-backed
+                // tensors in the Python layer, not read-only PyBytes).
+                let mutable_ptrs: Vec<*mut u8> = compressed_ptrs.iter().map(|&p| p as *mut u8).collect();
                 let res = run_aes_256_gcm_decrypt_kernel(
-                    compressed_ptrs.as_ptr() as *const *mut u8,
+                    mutable_ptrs.as_ptr() as *const *mut u8,
                     compressed_sizes.as_ptr(),
                     batch_size,
                     key.as_ptr(),
@@ -132,6 +143,15 @@ pub fn decompress_batch_gpu(
                 std::ptr::null_mut(),
             );
 
+            // CRITICAL: Synchronize CUDA stream before reading results.
+            // nvcompBatchedZstdDecompressAsync is asynchronous on the default stream.
+            // Without sync, actual_decompressed_sizes may contain garbage values.
+            let sync_res = cudaDeviceSynchronize();
+            if sync_res != 0 {
+                return Err(io::Error::new(io::ErrorKind::Other, 
+                    format!("cudaDeviceSynchronize failed with code {}", sync_res)));
+            }
+
             cudaFree(temp_gpu_ptr);
 
             if res != 0 {
@@ -144,7 +164,10 @@ pub fn decompress_batch_gpu(
 
     #[cfg(not(all(target_os = "linux", feature = "cuda")))]
     {
-        // Thread-safe raw pointer wrappers for Rayon parallel iterator
+        // Thread-safe raw pointer wrappers for Rayon parallel iterator.
+        // These are !Send/!Sync by default; we manually impl Send+Sync because
+        // the rayon::scope below guarantees all tasks complete before the
+        // caller-owned buffers behind these pointers can be dropped.
         struct SafePtr(*const u8);
         unsafe impl Send for SafePtr {}
         unsafe impl Sync for SafePtr {}
@@ -156,39 +179,51 @@ pub fn decompress_batch_gpu(
         let comp_safe: Vec<SafePtr> = compressed_ptrs.iter().map(|&p| SafePtr(p)).collect();
         let decomp_safe: Vec<SafeMutPtr> = decompressed_ptrs.iter().map(|&p| SafeMutPtr(p)).collect();
 
-        // Parallel CPU Fallback using Rayon
+        // Parallel CPU Fallback using Rayon.
+        // SAFETY: rayon::scope guarantees all spawned work completes before
+        // the scope exits, so comp_safe / decomp_safe (and the caller-owned
+        // buffers they point to) are guaranteed to outlive every Rayon task.
         use rayon::prelude::*;
-        
-        let actual_sizes: io::Result<Vec<usize>> = (0..batch_size)
-            .into_par_iter()
-            .map(|i| {
-                let compressed_slice = unsafe {
-                    std::slice::from_raw_parts(comp_safe[i].0, compressed_sizes[i])
-                };
-                
-                let decompressed_data = if let Some(key) = decryption_key {
-                    let mut decrypt_buf = Vec::new();
-                    crate::crypto::decrypt_block_inplace(compressed_slice, key, &mut decrypt_buf)?;
-                    crate::codec::decompress(&decrypt_buf, None)?
-                } else {
-                    crate::codec::decompress(compressed_slice, None)?
-                };
 
-                let actual_len = decompressed_data.len();
-                if actual_len > max_decompressed_sizes[i] {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        format!("Decompressed block {} size {} exceeds maximum buffer limit {}", i, actual_len, max_decompressed_sizes[i])
-                    ));
-                }
+        let mut actual_sizes: io::Result<Vec<usize>> = Ok(Vec::new());
 
-                unsafe {
-                    std::ptr::copy_nonoverlapping(decompressed_data.as_ptr(), decomp_safe[i].0, actual_len);
-                }
+        rayon::scope(|_s| {
+            actual_sizes = (0..batch_size)
+                .into_par_iter()
+                .map(|i| {
+                    // SAFETY: comp_safe[i].0 points to caller-owned memory that is
+                    // guaranteed alive for the duration of this rayon::scope.
+                    let compressed_slice = unsafe {
+                        std::slice::from_raw_parts(comp_safe[i].0, compressed_sizes[i])
+                    };
 
-                Ok(actual_len)
-            })
-            .collect();
+                    let decompressed_data = if let Some(key) = decryption_key {
+                        let mut decrypt_buf = Vec::new();
+                        crate::crypto::decrypt_block_inplace(compressed_slice, key, &mut decrypt_buf)?;
+                        crate::codec::decompress(&decrypt_buf, None)?
+                    } else {
+                        crate::codec::decompress(compressed_slice, None)?
+                    };
+
+                    let actual_len = decompressed_data.len();
+                    if actual_len > max_decompressed_sizes[i] {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            format!("Decompressed block {} size {} exceeds maximum buffer limit {}", i, actual_len, max_decompressed_sizes[i])
+                        ));
+                    }
+
+                    // SAFETY: decomp_safe[i].0 points to a caller-owned writable
+                    // buffer of at least max_decompressed_sizes[i] bytes, alive
+                    // for the duration of this rayon::scope.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(decompressed_data.as_ptr(), decomp_safe[i].0, actual_len);
+                    }
+
+                    Ok(actual_len)
+                })
+                .collect();
+        });
 
         actual_sizes
     }

@@ -130,6 +130,8 @@ pub struct BetaReader {
     chunk_index: HashMap<[u8; 32], usize>,
     /// Fast lookup: file_id → index into files
     file_index: HashMap<String, usize>,
+    /// Reverse lookup: chunk hash → file_id string (avoids O(N×M) linear scan)
+    chunk_to_file_id: HashMap<[u8; 32], String>,
     /// Bounded cache of decompressed blocks: block_offset → decompressed data.
     /// Limited to MAX_CACHED_BLOCKS entries to prevent OOM on large archives.
     cache: std::sync::Mutex<CacheInner>,
@@ -141,6 +143,8 @@ pub struct BetaReader {
     prefetch: std::sync::Mutex<PrefetchInner>,
     prefetch_lookahead: std::sync::atomic::AtomicUsize,
     shm_cache: Option<Arc<ShmBlockCache>>,
+    /// Number of DataLoader workers sharing this archive (for advise_dontneed guard)
+    num_workers: std::sync::atomic::AtomicUsize,
     prefetch_version: std::sync::atomic::AtomicU64,
     prefetch_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     ai_prefetcher: std::sync::Mutex<RiemannianSemanticPrefetcher>,
@@ -191,7 +195,7 @@ impl BetaReader {
 
         let mut uuid_bytes = [0u8; 16];
 
-        let (manifest_lazy, flat_manifest_bytes, chunk_index, file_index, file_id_cache, dictionary) = if is_flat {
+        let (manifest_lazy, flat_manifest_bytes, chunk_index, file_index, chunk_to_file_id, file_id_cache, dictionary) = if is_flat {
             let is_v6 = manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6);
             let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
             let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
@@ -255,6 +259,7 @@ impl BetaReader {
                 Some((header.manifest_offset as usize, header.manifest_size as usize)),
                 HashMap::new(),
                 HashMap::new(),
+                HashMap::new(),
                 file_id_cache,
                 None,
             )
@@ -281,6 +286,14 @@ impl BetaReader {
                 .map(|(i, f)| (f.id.clone(), i))
                 .collect();
 
+            // BUG 24 fix: build reverse lookup chunk_hash → file_id for O(1) access
+            let mut chunk_to_file_id: HashMap<[u8; 32], String> = HashMap::new();
+            for f in &manifest.files {
+                for h in &f.chunks {
+                    chunk_to_file_id.entry(*h).or_insert_with(|| f.id.clone());
+                }
+            }
+
             // Sanity check: manifest summary must match actual file count
             if manifest.summary.total_files != manifest.files.len() as u64 {
                 return Err(io::Error::new(
@@ -303,7 +316,7 @@ impl BetaReader {
 
             let lock = std::sync::OnceLock::new();
             let _ = lock.set(manifest);
-            (lock, None, chunk_index, file_index, file_id_cache, dictionary)
+            (lock, None, chunk_index, file_index, chunk_to_file_id, file_id_cache, dictionary)
         };
 
         let path_buf = std::fs::canonicalize(path.as_ref())
@@ -335,6 +348,7 @@ impl BetaReader {
             None
         };
 
+
         let reader = Self {
             mmap,
             file: file.try_clone()?,
@@ -343,6 +357,7 @@ impl BetaReader {
             flat_manifest_bytes,
             chunk_index,
             file_index,
+            chunk_to_file_id,
             cache: std::sync::Mutex::new(CacheInner {
                 block_cache: HashMap::new(),
                 block_cache_order: Vec::new(),
@@ -358,6 +373,7 @@ impl BetaReader {
             }),
             prefetch_lookahead: std::sync::atomic::AtomicUsize::new(16),
             shm_cache,
+            num_workers: std::sync::atomic::AtomicUsize::new(1),
             prefetch_version: std::sync::atomic::AtomicU64::new(0),
             prefetch_thread: std::sync::Mutex::new(None),
             ai_prefetcher: std::sync::Mutex::new(RiemannianSemanticPrefetcher::new()),
@@ -784,12 +800,17 @@ impl BetaReader {
                 let block_data = res_block?;
                 let block = Arc::new(block_data);
 
-                // Reclaim physical memory pages from Buffer Cache immediately
-                self.advise_dontneed(block_offset, comp_size);
+                // BUG 28 fix: only reclaim pages if single-worker or SHM cache active
+                if self.num_workers.load(std::sync::atomic::Ordering::Relaxed) <= 1 || self.shm_cache.is_some() {
+                    self.advise_dontneed(block_offset, comp_size);
+                }
 
                 let mut cache = self.cache.lock().unwrap();
                 cache.block_cache.insert(block_offset, block.clone());
-                cache.block_cache_order.push(block_offset);
+                // BUG 25 fix: prevent duplicate entries in block_cache_order
+                if !cache.block_cache_order.contains(&block_offset) {
+                    cache.block_cache_order.push(block_offset);
+                }
 
                 let start = inner_offset as usize;
                 let end = start + original_size as usize;
@@ -903,7 +924,10 @@ impl BetaReader {
                         cache.block_cache_order.remove(0);
                     }
                 }
-                cache.block_cache_order.push(block_offset);
+                // BUG 25 fix: prevent duplicate entries in block_cache_order
+                if !cache.block_cache_order.contains(&block_offset) {
+                    cache.block_cache_order.push(block_offset);
+                }
                 cache.block_cache.insert(block_offset, block.clone());
                 return Ok(block);
             }
@@ -968,8 +992,10 @@ impl BetaReader {
 
         let block = Arc::new(decompressed);
 
-        // Instantly advise the OS to reclaim page cache for the compressed block
-        self.advise_dontneed(block_offset, compressed_size as usize);
+        // BUG 28 fix: only reclaim pages if single-worker or SHM cache active
+        if self.num_workers.load(std::sync::atomic::Ordering::Relaxed) <= 1 || self.shm_cache.is_some() {
+            self.advise_dontneed(block_offset, compressed_size as usize);
+        }
 
         if let Some(ref shm) = self.shm_cache {
             shm.write_block(block_offset, &block);
@@ -982,7 +1008,10 @@ impl BetaReader {
                 cache.block_cache_order.remove(0);
             }
         }
-        cache.block_cache_order.push(block_offset);
+        // BUG 25 fix: prevent duplicate entries in block_cache_order
+        if !cache.block_cache_order.contains(&block_offset) {
+            cache.block_cache_order.push(block_offset);
+        }
         cache.block_cache.insert(block_offset, block.clone());
 
         LAST_BLOCK.with(|cell| {
@@ -1058,7 +1087,8 @@ impl BetaReader {
 
         let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
-        let file_id = self.manifest().files.iter().find(|f| f.chunks.contains(hash)).map(|f| f.id.as_str()).unwrap_or("");
+        // BUG 24 fix: O(1) reverse lookup instead of O(N×M) linear scan
+        let file_id = self.chunk_to_file_id.get(hash).map(|s| s.as_str()).unwrap_or("");
         self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
@@ -1140,7 +1170,8 @@ impl BetaReader {
 
         let record = &self.manifest().chunk_table[idx];
         let block_offset = record.offset;
-        let file_id = self.manifest().files.iter().find(|f| f.chunks.contains(hash)).map(|f| f.id.as_str()).unwrap_or("");
+        // BUG 24 fix: O(1) reverse lookup instead of O(N×M) linear scan
+        let file_id = self.chunk_to_file_id.get(hash).map(|s| s.as_str()).unwrap_or("");
         self.ai_prefetcher.lock().unwrap().record_transition(block_offset, file_id);
         let inner_offset = record.inner_offset as usize;
         let original_size = record.original_size as usize;
@@ -1455,7 +1486,7 @@ impl BetaReader {
         }
     }
 
-    pub fn set_prefetch_schedule(&self, schedule: Vec<String>) {
+    pub fn set_prefetch_schedule(self: &Arc<Self>, schedule: Vec<String>) {
         let version = {
             let mut prefetch = self.prefetch.lock().unwrap();
             prefetch.schedule = schedule;
@@ -1475,13 +1506,16 @@ impl BetaReader {
             }
         }
 
-        let self_ptr = self as *const Self as usize;
+        let weak_self = Arc::downgrade(self);
         let shm_cache_opt = self.shm_cache.clone();
 
         let handle = std::thread::spawn(move || {
-            let reader = unsafe { &*(self_ptr as *const Self) };
-            
             loop {
+                // Try to upgrade weak reference. If reader is dropped, exit.
+                let Some(reader) = weak_self.upgrade() else {
+                    break;
+                };
+
                 // Check if cancelled
                 if reader.prefetch_version.load(std::sync::atomic::Ordering::SeqCst) != version {
                     break;
@@ -1539,11 +1573,12 @@ impl BetaReader {
 
     pub fn adjust_lookahead_based_on_ram(&self) {
         if let Some(free_mem) = get_free_memory() {
-            let lookahead = if free_mem < 500 * 1024 * 1024 {
+            // BUG 27 fix: use u64 literals to prevent integer overflow on 32-bit platforms
+            let lookahead = if free_mem < 500u64 * 1024 * 1024 {
                 1
-            } else if free_mem < 2 * 1024 * 1024 * 1024 {
+            } else if free_mem < 2u64 * 1024 * 1024 * 1024 {
                 4
-            } else if free_mem < 4 * 1024 * 1024 * 1024 {
+            } else if free_mem < 4u64 * 1024 * 1024 * 1024 {
                 8
             } else {
                 16
@@ -1553,74 +1588,93 @@ impl BetaReader {
         }
     }
 
+    /// Set the number of DataLoader workers sharing this archive.
+    /// Used to guard advise_dontneed: with multiple workers, evicting pages
+    /// could hurt a sibling worker that mmaps the same file.
+    pub fn set_num_workers(&self, n: usize) {
+        self.num_workers.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Returns the next block offset to prefetch, if any, within the lookahead window.
+    /// BUG 26 fix: manifest lookups are performed outside the prefetch mutex scope
+    /// to avoid holding the lock during potentially expensive I/O operations.
     pub fn next_prefetch_offset(&self) -> Option<u64> {
-        let mut prefetch = self.prefetch.lock().unwrap();
-        let start = prefetch.current_idx;
-        let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
-        let end = std::cmp::min(start + lookahead, prefetch.schedule.len());
-        
+        // Step 1: snapshot the schedule window under the lock, then release it
+        let (_start, _end, schedule_slice) = {
+            let prefetch = self.prefetch.lock().unwrap();
+            let s = prefetch.current_idx;
+            let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
+            let e = std::cmp::min(s + lookahead, prefetch.schedule.len());
+            let slice: Vec<String> = prefetch.schedule[s..e].to_vec();
+            (s, e, slice)
+        };
+
+        // Step 2: perform manifest lookups WITHOUT holding the prefetch lock
+        let mut candidates: Vec<u64> = Vec::new();
+
         if let Some((offset, size)) = self.flat_manifest_bytes {
             let manifest_buf = &self.mmap[offset..offset + size];
-            for idx in start..end {
-                let file_id = &prefetch.schedule[idx];
+            for file_id in &schedule_slice {
                 if let Some(r) = crate::manifest::FlatManifest::lookup_raw(manifest_buf, file_id) {
-                    let block_offset = r.block_offset;
-                    let is_cached = if let Some(ref shm) = self.shm_cache {
-                        shm.contains(block_offset)
-                    } else {
-                        let cache = self.cache.lock().unwrap();
-                        cache.block_cache.contains_key(&block_offset)
-                    };
-                    if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
-                        prefetch.prefetching_offsets.insert(block_offset);
-                        return Some(block_offset);
-                    }
+                    candidates.push(r.block_offset);
                 }
             }
         } else {
-            for idx in start..end {
-                let file_id = &prefetch.schedule[idx];
+            for file_id in &schedule_slice {
                 if let Some(&idx) = self.file_index.get(file_id) {
                     let file_record = &self.manifest().files[idx];
                     for chunk_hash in &file_record.chunks {
                         if let Some(&idx) = self.chunk_index.get(chunk_hash) {
-                            let block_offset = self.manifest().chunk_table[idx].offset;
-                            let is_cached = if let Some(ref shm) = self.shm_cache {
-                                shm.contains(block_offset)
-                            } else {
-                                let cache = self.cache.lock().unwrap();
-                                cache.block_cache.contains_key(&block_offset)
-                            };
-                            if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
-                                prefetch.prefetching_offsets.insert(block_offset);
-                                return Some(block_offset);
-                            }
+                            candidates.push(self.manifest().chunk_table[idx].offset);
                         }
                     }
                 }
             }
         }
-        
+
+        // Step 3: re-acquire lock only to check/update prefetch state
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            for block_offset in &candidates {
+                let is_cached = if let Some(ref shm) = self.shm_cache {
+                    shm.contains(*block_offset)
+                } else {
+                    let cache = self.cache.lock().unwrap();
+                    cache.block_cache.contains_key(block_offset)
+                };
+                if !is_cached && !prefetch.prefetching_offsets.contains(block_offset) {
+                    prefetch.prefetching_offsets.insert(*block_offset);
+                    return Some(*block_offset);
+                }
+            }
+        }
+
+        // Step 4: AI predictions (also outside the prefetch lock)
         let predictions = {
             let ai = self.ai_prefetcher.lock().unwrap();
             let idx_guard = self.vector_index.read().unwrap();
+            let lookahead = self.prefetch_lookahead.load(std::sync::atomic::Ordering::Relaxed);
             if let Some(last_blk) = ai.last_block {
                 ai.predict_next(last_blk, &*idx_guard, self, lookahead)
             } else {
                 Vec::new()
             }
         };
-        for block_offset in predictions {
-            let is_cached = if let Some(ref shm) = self.shm_cache {
-                shm.contains(block_offset)
-            } else {
-                let cache = self.cache.lock().unwrap();
-                cache.block_cache.contains_key(&block_offset)
-            };
-            if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
-                prefetch.prefetching_offsets.insert(block_offset);
-                return Some(block_offset);
+
+        // Step 5: re-acquire lock only to check/update prefetch state for predictions
+        {
+            let mut prefetch = self.prefetch.lock().unwrap();
+            for block_offset in predictions {
+                let is_cached = if let Some(ref shm) = self.shm_cache {
+                    shm.contains(block_offset)
+                } else {
+                    let cache = self.cache.lock().unwrap();
+                    cache.block_cache.contains_key(&block_offset)
+                };
+                if !is_cached && !prefetch.prefetching_offsets.contains(&block_offset) {
+                    prefetch.prefetching_offsets.insert(block_offset);
+                    return Some(block_offset);
+                }
             }
         }
 
@@ -1758,7 +1812,10 @@ impl BetaReader {
                 }
             }
 
-            cache.block_cache_order.push(offset);
+            // BUG 25 fix: prevent duplicate entries in block_cache_order
+            if !cache.block_cache_order.contains(&offset) {
+                cache.block_cache_order.push(offset);
+            }
             cache.block_cache.insert(offset, Arc::new(decompressed));
         }
     }
@@ -1977,7 +2034,7 @@ mod tests {
         writer.add_file("hello.txt", b"Hello, NRA QUANTUM SUPERPOSITION BUFFER!");
         writer.save(&dir).unwrap();
 
-        let reader = BetaReader::open(&dir).unwrap();
+        let reader = Arc::new(BetaReader::open(&dir).unwrap());
         assert_eq!(reader.manifest().summary.total_files, 1);
 
         // Call set_prefetch_schedule to trigger background decompression

@@ -95,32 +95,28 @@ class NRADistributedSampler(Sampler):
         self.epoch = epoch
 
     def __iter__(self):
-        # 1. Generate full shuffled/unshuffled index list for the epoch
+        # 1. Generate this rank's shard directly using Rust DeterministicSampler
         if self.shuffle:
-            # Leverage NRA's fast Rust DeterministicSampler
-            indices = self._sampler.shard(self.epoch, 0, 1)
+            # Leverage NRA's Rust DeterministicSampler for direct rank-aware sharding
+            # (avoids generating full permutation and re-slicing in Python per Rule 4)
+            indices = list(self._sampler.shard(self.epoch, self.rank, self.num_replicas))
         else:
-            indices = list(range(self.total_size))
+            all_indices = list(range(self.total_size))
+            indices = all_indices[self.rank::self.num_replicas]
             
-        # 2. Add padding to make indices perfectly divisible across replicas if not dropping last
-        if not self.drop_last:
-            padding_needed = self.padded_size - len(indices)
+        # 2. Handle padding or truncation for divisibility
+        if self.drop_last:
+            indices = indices[:self.num_samples]
+        else:
+            padding_needed = self.num_samples - len(indices)
             if padding_needed > 0:
                 if padding_needed <= len(indices):
                     indices += indices[:padding_needed]
                 else:
                     indices += (indices * math.ceil(padding_needed / len(indices)))[:padding_needed]
-        else:
-            indices = indices[:self.padded_size]
             
-        assert len(indices) == self.padded_size, f"Padded size mismatch: {len(indices)} vs {self.padded_size}"
-        
-        # 3. Slice out the shard corresponding to this rank
-        # We perform simple strided slicing or block slicing. Let's do strided to maximize variance across ranks
-        rank_indices = indices[self.rank::self.num_replicas]
-        
-        assert len(rank_indices) == self.num_samples, f"Replica sample count mismatch: {len(rank_indices)} vs {self.num_samples}"
-        return iter(rank_indices)
+        assert len(indices) == self.num_samples, f"Replica sample count mismatch: {len(indices)} vs {self.num_samples}"
+        return iter(indices)
 
     def __len__(self) -> int:
         return self.num_samples
@@ -132,6 +128,8 @@ class NRADistributedSampler(Sampler):
         and dynamically adjusts the dataset's holographic_ratio (active_ratio)
         if this rank is a straggler compared to the cluster average.
         """
+        # NOTE: holographic_ratio mutation without lock is safe here because in DDP mode
+        # each process has its own instance of this sampler. No cross-process sharing occurs.
         if self._ema_step_time is None:
             self._ema_step_time = step_time
         else:
@@ -171,3 +169,14 @@ class NRADistributedSampler(Sampler):
             ds.holographic_ratio = new_ratio
             if hasattr(ds, "_active_ratio"):
                 ds._active_ratio = new_ratio
+
+    def __getstate__(self):
+        """Exclude Rust DeterministicSampler from pickling."""
+        state = self.__dict__.copy()
+        state['_sampler'] = None
+        return state
+
+    def __setstate__(self, state):
+        """Restore Rust DeterministicSampler after unpickling."""
+        self.__dict__.update(state)
+        self._sampler = nra.DeterministicSampler(self.seed, self.total_size)

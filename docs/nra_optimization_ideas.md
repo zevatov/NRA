@@ -62,7 +62,7 @@
 | 21 | **Kernel Bypass io_uring SQPOLL** | DPDK (kernel bypass) | I/O syscalls **→ 0**, IOPS **+30-50%** | `[ ] НЕ НАЧАТО` |
 | 22 | **Phase Transition Compression** | Термодинамика (фазовые переходы) | Pack speed **+20-40%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 23 | **Thread-Based Workers** | Meta SPDL / Колония муравьёв | Throughput **+100-200%** | `[ ] НЕ НАЧАТО` |
-| 24 | **Speculative Markov Chain** | CPU спекулятивное выполнение | Shuffle hit rate **+40-70%** | `[ ] НЕ НАЧАТО` |
+| 24 | **Speculative Markov Chain** | CPU спекулятивное выполнение | Shuffle hit rate **+40-70%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 25 | **Metamorphic Codec** | Биология (метаморфоз) | Epoch 2+ **+100-300%** | `[ ] НЕ НАЧАТО` |
 | 26 | **Hardware nvcomp / QAT** | NVIDIA nvcomp / Intel QAT | CPU декомпрессии **→ 0%**, FPS **+100-300%** | `[ ] НЕ НАЧАТО (v2.2)` |
 | 27 | **WASM Edge Streaming** | WebAssembly | Edge/Browser streaming **0ms** start | `[ ] НЕ НАЧАТО (v2.2)` |

@@ -10,10 +10,16 @@ import os
 import math
 import random
 import logging
+import warnings
 from typing import Callable, Optional, Union, Dict, Any, Tuple
 
 import torch
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
+
+# Suppress expected UserWarning from torch.frombuffer on read-only NraBuffer.
+# NRA uses read-only zero-copy buffers by design (Rule 48: Zero-Copy Buffer Protocol Proxy).
+# The warning is harmless as we never write through the resulting tensor.
+warnings.filterwarnings("ignore", message=".*The given buffer is not writable.*", category=UserWarning)
 
 try:
     import nra
@@ -59,7 +65,11 @@ class NRAMapDataset(Dataset):
         return_tensors: bool = False,
         holographic_ratio: Optional[float] = None,
         adaptive_relativistic_balance: bool = True,
-        prefetch_lookahead: int = 16
+        prefetch_lookahead: int = 16,
+        use_gpu_decompress: bool = False,
+        use_ebpf: bool = False,
+        device_id: int = 0,
+        decryption_key: Optional[Union[bytes, list]] = None
     ):
         """
         Initialize the local NRA dataset.
@@ -86,12 +96,26 @@ class NRAMapDataset(Dataset):
         logger.info(f"NRA Hardware-Aware Cascade: Selected layer -> {self.hardware_layer}")
         self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
         
+        self.use_gpu_decompress = use_gpu_decompress
+        self.use_ebpf = use_ebpf
+        self.device_id = device_id
+        self._gpu_cached_blocks = set()
+        self._ebpf_prefetcher = None
+        self._ebpf_fd = -1
+        self.decryption_key = decryption_key
+        
         # Read the file list in the main process to establish dataset size
         temp_archive = nra.BetaArchive(self.archive_path)
         self.file_ids = temp_archive.file_ids()
         self._archive = None  # Process-local cache
         self._markov_predictor = None
         self._access_counts = {}
+
+    def set_epoch(self, epoch: int):
+        """
+        Set the current epoch.
+        """
+        self._gpu_cached_blocks.clear()
 
     def _detect_hardware_layer(self) -> str:
         import sys
@@ -117,7 +141,96 @@ class NRAMapDataset(Dataset):
         """Process-safe archive accessor (lazy initialization)."""
         if self._archive is None:
             self._archive = nra.BetaArchive(self.archive_path)
+            if self.decryption_key is not None:
+                key_bytes = list(self.decryption_key)
+                if len(key_bytes) != 32:
+                    raise ValueError("decryption_key must be exactly 32 bytes")
+                self._archive.set_decryption_key(key_bytes)
+            
+            # eBPF Prefetcher setup inside the worker process
+            if self.use_ebpf:
+                import sys
+                if sys.platform.startswith("linux"):
+                    try:
+                        fd = os.open(self.archive_path, os.O_RDONLY)
+                        self._ebpf_fd = fd
+                        size = os.path.getsize(self.archive_path)
+                        self._ebpf_prefetcher = nra.EbpfPrefetcher()
+                        self._ebpf_prefetcher.register_archive(fd, size)
+                        
+                        def _bpf_callback(event_fd, offset, length):
+                            logger.debug(f"eBPF Event: fd={event_fd}, offset={offset}, len={length}")
+                            
+                        self._ebpf_prefetcher.start_polling(_bpf_callback)
+                        logger.info("eBPF Prefetcher initialized and started polling successfully.")
+                    except Exception as e:
+                        logger.warning(f"Failed to initialize eBPF Prefetcher: {e}. Falling back to standard prefetch.")
+                else:
+                    try:
+                        self._ebpf_prefetcher = nra.EbpfPrefetcher()
+                        self._ebpf_prefetcher.register_archive(999, 1024 * 1024)
+                        logger.info("eBPF Prefetcher dummy fallback initialized.")
+                    except Exception as e:
+                        logger.warning(f"Failed to initialize eBPF dummy prefetcher: {e}")
         return self._archive
+
+    def _decompress_blocks_gpu_batch(self, archive, offsets):
+        if not offsets:
+            return
+        
+        device = 'cuda' if torch.cuda.is_available() and self.device_id >= 0 else 'cpu'
+        key = archive.get_decryption_key()
+        max_decomp_size = 8 * 1024 * 1024
+        
+        comp_ptrs = []
+        comp_sizes = []
+        decomp_ptrs = []
+        decomp_tensors = []
+        # Keep references to comp_tensors to prevent GC from freeing underlying memory
+        # while raw pointers in comp_ptrs are in use
+        comp_tensors = []
+        
+        for offset in offsets:
+            try:
+                comp_data, expected_crc, encrypted = archive.get_block_info_and_compressed_data(offset)
+                # Convert PyBytes (read-only) to bytearray (writable) to avoid
+                # torch.frombuffer UserWarning about non-writable buffers
+                comp_data_rw = bytearray(comp_data)
+                comp_tensor = torch.frombuffer(comp_data_rw, dtype=torch.uint8)
+                decomp_tensor = torch.empty(max_decomp_size, dtype=torch.uint8, device=device)
+                
+                comp_ptrs.append(comp_tensor.data_ptr())
+                comp_sizes.append(len(comp_data_rw))
+                decomp_ptrs.append(decomp_tensor.data_ptr())
+                decomp_tensors.append(decomp_tensor)
+                comp_tensors.append(comp_tensor)
+            except Exception as e:
+                logger.warning(f"Failed to prepare GPU decompression for block {offset}: {e}")
+                
+        if not comp_ptrs:
+            return
+            
+        try:
+            actual_sizes = nra.decompress_batch_gpu(
+                self.device_id,
+                comp_ptrs,
+                comp_sizes,
+                decomp_ptrs,
+                [max_decomp_size] * len(comp_ptrs),
+                key
+            )
+            
+            for i, offset in enumerate(offsets):
+                actual_size = actual_sizes[i]
+                decomp_tensor = decomp_tensors[i]
+                if device == 'cuda':
+                    decomp_bytes = decomp_tensor[:actual_size].cpu().numpy().tobytes()
+                else:
+                    decomp_bytes = decomp_tensor[:actual_size].numpy().tobytes()
+                archive.insert_prefetched_block(offset, decomp_bytes)
+                self._gpu_cached_blocks.add(offset)
+        except Exception as e:
+            logger.warning(f"GPU batch decompression failed: {e}. Falling back to standard CPU decompression on demand.")
 
     def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
         """Get or lazily initialize the Markov Chain Predictor."""
@@ -150,9 +263,9 @@ class NRAMapDataset(Dataset):
             v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
             gamma = 1.0 / math.sqrt(1.0 - v * v)
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
+            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
             
-        self._active_ratio = active_ratio
+        self._active_ratio = max(0.3, active_ratio)
         return active_ratio
 
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
@@ -186,10 +299,28 @@ class NRAMapDataset(Dataset):
                     self.file_ids[(idx + i) % total_files]
                     for i in range(1, 1 + self.prefetch_lookahead)
                 ]
+            if self.use_gpu_decompress:
+                try:
+                    offsets = archive.next_block_offsets(predicted_ids, 4)
+                    uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
+                    if uncached_offsets:
+                        self._decompress_blocks_gpu_batch(archive, uncached_offsets)
+                except Exception as e:
+                    logger.warning(f"Failed to run GPU prefetch batch: {e}")
+            else:
+                try:
+                    archive.set_prefetch_schedule(predicted_ids)
+                except Exception as e:
+                    logger.warning(f"Failed to set prefetch schedule: {e}")
+
+        # On-demand GPU decompression checks before actual file read
+        if self.use_gpu_decompress:
             try:
-                archive.set_prefetch_schedule(predicted_ids)
+                block_offset = archive.get_file_block_offset(file_id)
+                if block_offset is not None and block_offset not in self._gpu_cached_blocks:
+                    self._decompress_blocks_gpu_batch(archive, [block_offset])
             except Exception as e:
-                logger.warning(f"Failed to set prefetch schedule: {e}")
+                logger.warning(f"Failed to run GPU decompression on demand: {e}")
 
         ratio = self._active_ratio
         
@@ -247,17 +378,29 @@ class NRAMapDataset(Dataset):
                 self._archive.release_all_memory()
             except Exception:
                 pass
+        # Close leaked eBPF file descriptor
+        if hasattr(self, "_ebpf_fd") and self._ebpf_fd >= 0:
+            try:
+                os.close(self._ebpf_fd)
+            except OSError:
+                pass
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state['_archive'] = None
         state['_markov_predictor'] = None
+        state['_ebpf_prefetcher'] = None
+        state['_ebpf_fd'] = -1
+        state['_gpu_cached_blocks'] = set()
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._archive = None
         self._markov_predictor = None
+        self._ebpf_prefetcher = None
+        self._ebpf_fd = -1
+        self._gpu_cached_blocks = set()
 
 
 class NRACloudDataset(Dataset):
@@ -358,9 +501,9 @@ class NRACloudDataset(Dataset):
             v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
             gamma = 1.0 / math.sqrt(1.0 - v * v)
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
+            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
             
-        self._active_ratio = active_ratio
+        self._active_ratio = max(0.3, active_ratio)
         return active_ratio
 
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
@@ -508,7 +651,11 @@ class NRAIterableDataset(IterableDataset):
         prefetch_lookahead: int = 16,
         return_tensors: bool = False,
         holographic_ratio: Optional[float] = None,
-        adaptive_relativistic_balance: bool = True
+        adaptive_relativistic_balance: bool = True,
+        use_gpu_decompress: bool = False,
+        use_ebpf: bool = False,
+        device_id: int = 0,
+        decryption_key: Optional[Union[bytes, list]] = None
     ):
         """
         Initialize the Iterable NRA dataset.
@@ -530,6 +677,14 @@ class NRAIterableDataset(IterableDataset):
         self.adaptive_relativistic_balance = adaptive_relativistic_balance
         self._ema_latency = None
         self._active_ratio = holographic_ratio if holographic_ratio is not None else 1.0
+        
+        self.use_gpu_decompress = use_gpu_decompress
+        self.use_ebpf = use_ebpf
+        self.device_id = device_id
+        self._gpu_cached_blocks = set()
+        self._ebpf_prefetcher = None
+        self._ebpf_fd = -1
+        self.decryption_key = decryption_key
         
         if shuffle_mode not in ("global", "block_window", None):
             raise ValueError(f"Invalid shuffle_mode: {shuffle_mode}. Choose from 'global', 'block_window', or None.")
@@ -570,6 +725,7 @@ class NRAIterableDataset(IterableDataset):
         to ensure different deterministic shuffling permutations.
         """
         self.epoch = epoch
+        self._gpu_cached_blocks.clear()
 
     def _detect_hardware_layer(self) -> str:
         import sys
@@ -598,7 +754,95 @@ class NRAIterableDataset(IterableDataset):
                 self._archive = nra.CloudArchive(self.source)
             else:
                 self._archive = nra.BetaArchive(self.source)
+                if self.decryption_key is not None:
+                    key_bytes = list(self.decryption_key)
+                    if len(key_bytes) != 32:
+                        raise ValueError("decryption_key must be exactly 32 bytes")
+                    self._archive.set_decryption_key(key_bytes)
+                
+                # eBPF Prefetcher setup inside the worker process
+                if self.use_ebpf:
+                    import sys
+                    if sys.platform.startswith("linux"):
+                        try:
+                            fd = os.open(self.source, os.O_RDONLY)
+                            self._ebpf_fd = fd
+                            size = os.path.getsize(self.source)
+                            self._ebpf_prefetcher = nra.EbpfPrefetcher()
+                            self._ebpf_prefetcher.register_archive(fd, size)
+                            
+                            def _bpf_callback(event_fd, offset, length):
+                                logger.debug(f"eBPF Event (Iterable): fd={event_fd}, offset={offset}, len={length}")
+                                
+                            self._ebpf_prefetcher.start_polling(_bpf_callback)
+                            logger.info("eBPF Prefetcher initialized and started polling successfully.")
+                        except Exception as e:
+                            logger.warning(f"Failed to initialize eBPF Prefetcher: {e}. Falling back.")
+                    else:
+                        try:
+                            self._ebpf_prefetcher = nra.EbpfPrefetcher()
+                            self._ebpf_prefetcher.register_archive(999, 1024 * 1024)
+                            logger.info("eBPF Prefetcher dummy fallback initialized.")
+                        except Exception as e:
+                            logger.warning(f"Failed to initialize eBPF dummy prefetcher: {e}")
         return self._archive
+
+    def _decompress_blocks_gpu_batch(self, archive, offsets):
+        if not offsets:
+            return
+        
+        device = 'cuda' if torch.cuda.is_available() and self.device_id >= 0 else 'cpu'
+        key = archive.get_decryption_key()
+        max_decomp_size = 8 * 1024 * 1024
+        
+        comp_ptrs = []
+        comp_sizes = []
+        decomp_ptrs = []
+        decomp_tensors = []
+        # Keep references to comp_tensors to prevent GC from freeing underlying memory
+        comp_tensors = []
+        
+        for offset in offsets:
+            try:
+                comp_data, expected_crc, encrypted = archive.get_block_info_and_compressed_data(offset)
+                # Convert PyBytes (read-only) to bytearray (writable) to avoid
+                # torch.frombuffer UserWarning about non-writable buffers
+                comp_data_rw = bytearray(comp_data)
+                comp_tensor = torch.frombuffer(comp_data_rw, dtype=torch.uint8)
+                decomp_tensor = torch.empty(max_decomp_size, dtype=torch.uint8, device=device)
+                
+                comp_ptrs.append(comp_tensor.data_ptr())
+                comp_sizes.append(len(comp_data_rw))
+                decomp_ptrs.append(decomp_tensor.data_ptr())
+                decomp_tensors.append(decomp_tensor)
+                comp_tensors.append(comp_tensor)
+            except Exception as e:
+                logger.warning(f"Failed to prepare GPU decompression for block {offset}: {e}")
+                
+        if not comp_ptrs:
+            return
+            
+        try:
+            actual_sizes = nra.decompress_batch_gpu(
+                self.device_id,
+                comp_ptrs,
+                comp_sizes,
+                decomp_ptrs,
+                [max_decomp_size] * len(comp_ptrs),
+                key
+            )
+            
+            for i, offset in enumerate(offsets):
+                actual_size = actual_sizes[i]
+                decomp_tensor = decomp_tensors[i]
+                if device == 'cuda':
+                    decomp_bytes = decomp_tensor[:actual_size].cpu().numpy().tobytes()
+                else:
+                    decomp_bytes = decomp_tensor[:actual_size].numpy().tobytes()
+                archive.insert_prefetched_block(offset, decomp_bytes)
+                self._gpu_cached_blocks.add(offset)
+        except Exception as e:
+            logger.warning(f"GPU batch decompression failed: {e}. Falling back to standard CPU decompression on demand.")
 
     def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
         """Get or lazily initialize the Markov Chain Predictor."""
@@ -627,12 +871,13 @@ class NRAIterableDataset(IterableDataset):
             v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
             gamma = 1.0 / math.sqrt(1.0 - v * v)
             max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.1, min(max_ratio, max_ratio / gamma))
+            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
             
-        self._active_ratio = active_ratio
+        self._active_ratio = max(0.3, active_ratio)
         return active_ratio
 
     def __iter__(self):
+        self._gpu_cached_blocks.clear()
         # 1. Determine Distributed rank/world_size
         rank = 0
         world_size = 1
@@ -671,12 +916,15 @@ class NRAIterableDataset(IterableDataset):
         # 4. Stream samples
         archive = self._get_archive()
         if self.prefetch_lookahead > 0:
-            schedule_ids = [self.file_ids[idx] for idx in indices]
-            archive.set_prefetch_schedule(schedule_ids)
+            if self.use_gpu_decompress and not self.is_cloud:
+                pass
+            else:
+                schedule_ids = [self.file_ids[idx] for idx in indices]
+                archive.set_prefetch_schedule(schedule_ids)
         
         predictor = self._get_markov_predictor()
         try:
-            for idx in indices:
+            for loop_idx, idx in enumerate(indices):
                 import time
                 file_id = self.file_ids[idx]
                 
@@ -685,6 +933,28 @@ class NRAIterableDataset(IterableDataset):
                 
                 # Train the Markov Chain Predictor
                 predictor.observe(file_id)
+
+                # GPU Prefetch & On-demand Decompression
+                if self.use_gpu_decompress and not self.is_cloud:
+                    # Prefetch
+                    if self.prefetch_lookahead > 0:
+                        try:
+                            predicted_indices = indices[loop_idx + 1 : loop_idx + 1 + self.prefetch_lookahead]
+                            predicted_ids = [self.file_ids[p_idx] for p_idx in predicted_indices]
+                            if predicted_ids:
+                                offsets = archive.next_block_offsets(predicted_ids, 4)
+                                uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
+                                if uncached_offsets:
+                                    self._decompress_blocks_gpu_batch(archive, uncached_offsets)
+                        except Exception as e:
+                            logger.warning(f"Failed to run GPU prefetch batch: {e}")
+                    # On-demand
+                    try:
+                        block_offset = archive.get_file_block_offset(file_id)
+                        if block_offset is not None and block_offset not in self._gpu_cached_blocks:
+                            self._decompress_blocks_gpu_batch(archive, [block_offset])
+                    except Exception as e:
+                        logger.warning(f"Failed to run GPU decompression on demand: {e}")
 
                 ratio = self._active_ratio
                 
@@ -735,6 +1005,18 @@ class NRAIterableDataset(IterableDataset):
                     data = raw_bytes
                 yield file_id, data
         finally:
+            # Stop eBPF prefetcher and close its file descriptor to prevent resource leaks
+            if hasattr(self, '_ebpf_prefetcher') and self._ebpf_prefetcher is not None:
+                try:
+                    self._ebpf_prefetcher.stop()
+                except Exception:
+                    pass
+            if hasattr(self, '_ebpf_fd') and self._ebpf_fd >= 0:
+                try:
+                    os.close(self._ebpf_fd)
+                    self._ebpf_fd = -1
+                except OSError:
+                    pass
             try:
                 if self._archive is not None and not self.is_cloud:
                     self._archive.release_all_memory()
@@ -763,6 +1045,12 @@ class NRAIterableDataset(IterableDataset):
                     self._archive.release_all_memory()
             except Exception:
                 pass
+        # Close leaked eBPF file descriptor
+        if hasattr(self, "_ebpf_fd") and self._ebpf_fd >= 0:
+            try:
+                os.close(self._ebpf_fd)
+            except OSError:
+                pass
 
     def metrics(self) -> Dict[str, Any]:
         """Get the current snapshot of cloud streaming metrics (only applicable to Cloud sources)."""
@@ -776,6 +1064,9 @@ class NRAIterableDataset(IterableDataset):
         state['_archive'] = None
         state['_sampler'] = None
         state['_markov_predictor'] = None
+        state['_ebpf_prefetcher'] = None
+        state['_ebpf_fd'] = -1
+        state['_gpu_cached_blocks'] = set()
         return state
 
     def __setstate__(self, state):
@@ -783,3 +1074,6 @@ class NRAIterableDataset(IterableDataset):
         self._archive = None
         self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
         self._markov_predictor = None
+        self._ebpf_prefetcher = None
+        self._ebpf_fd = -1
+        self._gpu_cached_blocks = set()

@@ -279,6 +279,18 @@ class PurePythonBetaReader:
     def release_all_memory(self):
         self._block_cache.clear()
 
+    def set_prefetch_schedule(self, schedule_ids):
+        """No-op in pure-Python fallback (prefetch is a Rust optimization)."""
+        pass
+
+    def set_decryption_key(self, key):
+        """No-op in pure-Python fallback (encryption not supported)."""
+        pass
+
+    def get_decryption_key(self):
+        """Return None in pure-Python fallback."""
+        return None
+
     def __del__(self):
         if hasattr(self, "_file") and self._file:
             self._file.close()
@@ -677,6 +689,49 @@ def mock_nra_module():
         
         MarkovChainPredictor = MarkovChainPredictor
         
+        class DeterministicSampler:
+            """Pure-Python fallback for the Rust DeterministicSampler."""
+            def __init__(self, seed, total_size):
+                self._seed = seed
+                self._total_size = total_size
+            
+            def shard(self, epoch, rank, world_size):
+                """Return deterministic shard of indices for given rank."""
+                import random as _rnd
+                rng = _rnd.Random(self._seed + epoch)
+                indices = list(range(self._total_size))
+                rng.shuffle(indices)
+                return indices[rank::world_size]
+            
+            def shard_block_window(self, epoch, rank, world_size, window_size, files_per_block):
+                """Simplified block-window shuffle fallback."""
+                return self.shard(epoch, rank, world_size)
+        
+        DeterministicSampler = DeterministicSampler
+        
+        class GpuDirectBuffer:
+            """Dummy GpuDirectBuffer for non-GPU platforms."""
+            def __init__(self, size, device_id):
+                self._size = size
+                self._device_id = device_id
+            def is_gpu_mapped(self):
+                return False
+        
+        GpuDirectBuffer = GpuDirectBuffer
+        
+        class EbpfPrefetcher:
+            """Dummy eBPF Prefetcher for non-Linux platforms."""
+            def __init__(self):
+                self._running = False
+            def register_archive(self, fd, size):
+                pass
+            def start_polling(self, callback):
+                self._running = True
+            def stop(self):
+                self._running = False
+        
+        EbpfPrefetcher = EbpfPrefetcher
+        
         class CloudArchive:
             def __init__(self, url):
                 raise NotImplementedError("CloudArchive is not supported in the Pure-Python fallback.")
@@ -706,3 +761,4 @@ def mock_nra_module():
                 writer.close()
                 
     sys.modules["nra"] = MockNraModule
+
