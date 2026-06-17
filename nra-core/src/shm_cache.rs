@@ -20,6 +20,8 @@ const QUANTUM_NUM_SLOTS: usize = 8;
 const QUANTUM_SLOTS_START: usize = HEADERS_TOTAL_SIZE + NUM_SLOTS * SLOT_SIZE;
 pub const TOTAL_SHM_SIZE: usize = QUANTUM_SLOTS_START + QUANTUM_NUM_SLOTS * SLOT_SIZE;
 
+const QUANTUM_HEADER_OFFSET: usize = std::mem::size_of::<SharedHeader>() + NUM_SLOTS * std::mem::size_of::<SlotHeader>();
+
 const STATE_EMPTY: u32 = 0;
 const STATE_WRITING: u32 = 1;
 const STATE_VALID: u32 = 2;
@@ -258,15 +260,17 @@ impl ShmBlockCache {
     }
 
     fn quantum_header(&self) -> &QuantumHeader {
+        assert_eq!(QUANTUM_HEADER_OFFSET, 4160);
         unsafe {
-            let ptr = self.addr.add(4160) as *const QuantumHeader;
+            let ptr = self.addr.add(QUANTUM_HEADER_OFFSET) as *const QuantumHeader;
             &*ptr
         }
     }
 
     fn active_jobs(&self) -> &[ActiveJob] {
+        assert_eq!(QUANTUM_HEADER_OFFSET, 4160);
         unsafe {
-            let ptr = self.addr.add(4160 + std::mem::size_of::<QuantumHeader>()) as *const ActiveJob;
+            let ptr = self.addr.add(QUANTUM_HEADER_OFFSET + std::mem::size_of::<QuantumHeader>()) as *const ActiveJob;
             std::slice::from_raw_parts(ptr, 64)
         }
     }

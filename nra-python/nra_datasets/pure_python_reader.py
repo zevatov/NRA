@@ -3,6 +3,8 @@ import sys
 import struct
 import warnings
 import zlib
+import collections
+import hashlib
 from typing import List, Dict, Tuple, Optional, Any
 
 # Optional Zstd support
@@ -160,7 +162,7 @@ class PurePythonBetaReader:
             current_pos = null_pos + 1
             
         # Local decompression cache to avoid repeating Zstd decoding
-        self._block_cache = {}
+        self._block_cache = collections.OrderedDict()
 
     def file_ids(self) -> List[str]:
         return self._file_ids
@@ -202,6 +204,7 @@ class PurePythonBetaReader:
     def _decompress_block(self, offset: int, compressed_size: int, expected_crc: int) -> bytes:
         """Decompress a solid block from the archive."""
         if offset in self._block_cache:
+            self._block_cache.move_to_end(offset)
             return self._block_cache[offset]
             
         self._file.seek(offset)
@@ -233,9 +236,9 @@ class PurePythonBetaReader:
         else:
             raise ValueError(f"Unsupported codec tag in pure-Python reader: 0x{codec_tag:02X}")
             
-        # Simple LRU cache eviction (keep up to 8 blocks in Python memory)
+        # LRU cache eviction (keep up to 8 blocks in Python memory)
         if len(self._block_cache) >= 8:
-            self._block_cache.clear()
+            self._block_cache.popitem(last=False)
             
         self._block_cache[offset] = decompressed
         return decompressed
@@ -338,7 +341,7 @@ class PurePythonBetaWriter:
             "original_size": original_size,
             "inner_offset": inner_offset,
             "string_offset": string_offset,
-            "hash": zlib.crc32(data).to_bytes(4, "little") + b"\x00" * 28 # Dummy hash for fallback
+            "hash": hashlib.blake2b(data, digest_size=16).digest() + b"\x00" * 16
         })
         self.total_chunks += 1
 
@@ -502,7 +505,7 @@ def delta_pack(archive_path: str, new_files: List[Tuple[str, bytes]]) -> int:
     
     for file_id, data in new_files:
         original_size = len(data)
-        file_hash = zlib.crc32(data).to_bytes(4, "little") + b"\x00" * 28
+        file_hash = hashlib.blake2b(data, digest_size=16).digest() + b"\x00" * 16
         
         if file_hash in known_hashes:
             # Deduplicated
@@ -704,8 +707,28 @@ def mock_nra_module():
                 return indices[rank::world_size]
             
             def shard_block_window(self, epoch, rank, world_size, window_size, files_per_block):
-                """Simplified block-window shuffle fallback."""
-                return self.shard(epoch, rank, world_size)
+                """Block-window shuffle fallback matching the logic of Rust implementation."""
+                import random as _rnd
+                rng = _rnd.Random(self._seed + epoch)
+                total = self._total_size
+                if total == 0 or files_per_block == 0 or window_size == 0:
+                    indices = list(range(total))
+                    return indices[rank::world_size]
+                block_count = (total + files_per_block - 1) // files_per_block
+                block_order = list(range(block_count))
+                for window_start in range(0, block_count, window_size):
+                    window_end = min(window_start + window_size, block_count)
+                    for i in range(window_end - 1, window_start, -1):
+                        j = rng.randint(window_start, i)
+                        block_order[i], block_order[j] = block_order[j], block_order[i]
+                result = []
+                for block_idx in block_order:
+                    start = block_idx * files_per_block
+                    end = min(start + files_per_block, total)
+                    indices = list(range(start, end))
+                    rng.shuffle(indices)
+                    result.extend(indices)
+                return result[rank::world_size]
         
         DeterministicSampler = DeterministicSampler
         

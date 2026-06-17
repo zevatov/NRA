@@ -5,7 +5,7 @@
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-1.5.0-brightgreen)](https://pypi.org/project/nra/1.5.0/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.2-brightgreen)](https://pypi.org/project/nra/2.5.2/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -31,7 +31,7 @@
 | :--- | :---: | :---: |
 | 🛑 **Tar.gz** | 38.0 секунд | ~30 минут (Требует полного скачивания) |
 | 🛑 **ZIP** | 13.4 секунд | Невозможно (Скачивание целиком) |
-| 🏆 **NRA** | **3.3 секунды** (в 11.5x быстрее) | **150 миллисекунд** (Zero-Download) |
+| 🏆 **NRA** | **3.3 секунды** (в 11.5x быстрее) | **10-40 секунд** (Скачивание и разбор манифеста) |
 
 NRA выжимает 100% из всех ядер вашего процессора (благодаря Rust Rayon) и склеивает файлы в 4-мегабайтные Solid-блоки, обеспечивая мгновенный случайный доступ O(1).
 
@@ -43,7 +43,7 @@ NRA выжимает 100% из всех ядер вашего процессор
 
 ## 🏆 Конкурентный Радар: NRA против Всех
 
-NRA v4.5 — **единственный** формат, который набирает максимум по **всем** техническим параметрам: Cloud Streaming, Random Access, PyTorch Integration, Шифрование, Дедупликация и Отказоустойчивость.
+NRA v2.5.2 — **единственный** формат, который набирает максимум по **всем** техническим параметрам: Cloud Streaming, Random Access, PyTorch Integration, Шифрование, Дедупликация и Отказоустойчивость.
 
 <div align="center">
   <img src="docs/assets/radar_ru.png" alt="Competitive Radar" width="700"/>
@@ -61,42 +61,37 @@ NRA v4.5 — **единственный** формат, который наби�
 
 ### Вариант 1: Используй наш готовый NRA-датасет на Hugging Face
 
-Мы разместили предобработанный CIFAR-10 в формате `.nra` на Hugging Face. **Обучи модель прямо сейчас, не скачивая ни одного байта:**
+Мы разместили предобработанный CIFAR-10 в формате `.nra` на Hugging Face. **Обучи модель прямо сейчас с помощью On-Demand Cloud Streaming:**
 
 ```bash
-pip install nra==1.5.0 torch
+pip install nra torch torchvision Pillow
 ```
 
 ```python
-import nra
-import torch
-from torch.utils.data import Dataset, DataLoader
+import io, torch
+from PIL import Image
+from torchvision import transforms
+from nra_datasets.pytorch import NRAMapDataset
+from torch.utils.data import DataLoader
 
-class NraStreamDataset(Dataset):
-    def __init__(self, url):
-        self.url = url
-        # Манифест скачивается за 150мс. Сам архив остается в облаке!
-        self.file_ids = nra.CloudArchive(url).file_ids()
-        self._archive = None
-        
-    def __len__(self):
-        return len(self.file_ids)
-        
-    def __getitem__(self, idx):
-        if self._archive is None:
-            self._archive = nra.CloudArchive(self.url)
-        raw_bytes = self._archive.read_file(self.file_ids[idx])
-        return torch.tensor([len(raw_bytes)], dtype=torch.float32)
+def transform_fn(raw_bytes):
+    img = Image.open(io.BytesIO(raw_bytes)).convert('RGB')
+    return transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+    ])(img)
 
-# 🤗 Наш готовый датасет на Hugging Face (формат NRA)
-dataset = NraStreamDataset(
-    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra"
+# Датасет 5 ГБ, 101,000 изображений — стриминг прямо из Hugging Face
+dataset = NRAMapDataset(
+    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra",
+    transform=transform_fn,
+    filter_ext=".jpg",
 )
-loader = DataLoader(dataset, batch_size=256, num_workers=4)
+loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
 
 for batch in loader:
-    # Обучение стартует на 0-й секунде. Ноль байт на вашем SSD!
     pass
+```
 ```
 
 > 🤗 **Все бенчмарк-датасеты на Hugging Face:** [**zevatov/nra-benchmarks**](https://huggingface.co/datasets/zevatov/nra-benchmarks) — Food-101, Wikitext, Pokemon, Minds14, GPT-2, Synthetic

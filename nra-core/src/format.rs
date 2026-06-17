@@ -24,12 +24,24 @@ pub struct NraHeader {
 
 impl NraHeader {
     pub fn new(manifest_size: u64, data_section_offset: u64) -> Self {
+        Self::new_with_block_size(manifest_size, data_section_offset, 4 * 1024 * 1024)
+    }
+
+    pub fn new_with_block_size(manifest_size: u64, data_section_offset: u64, block_size: usize) -> Self {
         Self {
             version: FORMAT_VERSION,
-            flags: 0, // Reserved for future bitflags
+            flags: ((block_size + 1023) / 1024) as u16, // block size in KB
             manifest_offset: HEADER_SIZE as u64,
             manifest_size,
             data_section_offset,
+        }
+    }
+
+    pub fn block_size(&self) -> usize {
+        if self.flags == 0 {
+            4 * 1024 * 1024
+        } else {
+            self.flags as usize * 1024
         }
     }
 

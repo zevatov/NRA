@@ -198,7 +198,22 @@ impl BetaWriter {
         all_chunks.extend(compressible_chunks);
         all_chunks.extend(incompressible_chunks);
 
-        // Group into blocks of ~SOLID_BLOCK_SIZE
+        let median_size = if self.recipes.is_empty() {
+            0
+        } else {
+            let mut sizes: Vec<u64> = self.recipes.iter().map(|r| r.original_size).collect();
+            sizes.sort_unstable();
+            let mid = sizes.len() / 2;
+            if sizes.len() % 2 == 0 {
+                (sizes[mid - 1] + sizes[mid]) / 2
+            } else {
+                sizes[mid]
+            }
+        };
+        // Assume batch_size = 32 as requested/defaulted
+        let block_size = std::cmp::max(256 * 1024, std::cmp::min(8 * 1024 * 1024, median_size as usize * 32));
+
+        // Group into blocks of ~block_size
         struct BlockPlan {
             chunk_indices: Vec<usize>, // indices into all_chunks
             is_hot: bool,
@@ -213,7 +228,7 @@ impl BetaWriter {
                 let chunk_size = all_chunks[i].1.len();
                 current_size += chunk_size;
                 current.chunk_indices.push(i);
-                if current_size >= SOLID_BLOCK_SIZE {
+                if current_size >= block_size {
                     block_plans.push(current);
                     current = BlockPlan { chunk_indices: Vec::new(), is_hot: true };
                     current_size = 0;
@@ -230,7 +245,7 @@ impl BetaWriter {
             let chunk_size = all_chunks[i].1.len();
             current_size += chunk_size;
             current.chunk_indices.push(i);
-            if current_size >= SOLID_BLOCK_SIZE {
+            if current_size >= block_size {
                 block_plans.push(current);
                 current = BlockPlan { chunk_indices: Vec::new(), is_hot: false };
                 current_size = 0;
@@ -409,7 +424,7 @@ impl BetaWriter {
                 manifest_size = manifest_bytes.len() as u64;
             }
 
-            let header = NraHeader::new(manifest_bytes.len() as u64, HEADER_SIZE as u64 + manifest_bytes.len() as u64);
+            let header = NraHeader::new_with_block_size(manifest_bytes.len() as u64, HEADER_SIZE as u64 + manifest_bytes.len() as u64, block_size);
 
             // Write flat manifest format
             let file = File::create(path)?;
@@ -502,7 +517,7 @@ impl BetaWriter {
         let data_section_offset = HEADER_SIZE as u64 + raw_manifest_size as u64;
 
         // The header stores the actual manifest size on disk
-        let header = NraHeader::new(actual_manifest_size as u64, data_section_offset);
+        let header = NraHeader::new_with_block_size(actual_manifest_size as u64, data_section_offset, block_size);
 
         // === Phase 6: Write ===
         let file = File::create(path)?;

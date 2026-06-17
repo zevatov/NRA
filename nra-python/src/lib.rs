@@ -418,7 +418,8 @@ pub struct CloudArchive {
 #[pymethods]
 impl CloudArchive {
     #[new]
-    pub fn new(py: Python<'_>, url: &str) -> PyResult<Self> {
+    #[pyo3(signature = (url, max_cache_blocks = None))]
+    pub fn new(py: Python<'_>, url: &str, max_cache_blocks: Option<usize>) -> PyResult<Self> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to start tokio runtime: {}", e)))?;
         let rt = Arc::new(rt);
@@ -428,7 +429,7 @@ impl CloudArchive {
         let reader = py.allow_threads(move || {
             rt_clone.block_on(async move {
                 let streamer = HttpRandomAccess::new(&url_clone);
-                AsyncBetaReader::open(streamer).await
+                AsyncBetaReader::open(streamer, max_cache_blocks).await
             })
         }).map_err(|e| PyIOError::new_err(format!("Failed to open cloud archive: {}", e)))?;
 

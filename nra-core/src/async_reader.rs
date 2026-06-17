@@ -32,9 +32,9 @@ pub trait AsyncRandomAccess: Send + Sync {
     fn size(&self) -> impl std::future::Future<Output = io::Result<u64>> + Send;
 }
 
-/// Maximum number of decompressed blocks to keep in the async cache.
+/// Default maximum number of decompressed blocks to keep in the async cache.
 /// At 4 MB per block, 64 entries ≈ 256 MB max cache footprint.
-const MAX_CACHED_BLOCKS: usize = 64;
+const DEFAULT_MAX_CACHED_BLOCKS: usize = 64;
 
 /// Asynchronous reader for NRA BETA archives (Cloud Streaming).
 pub struct AsyncBetaReader<R: AsyncRandomAccess> {
@@ -44,11 +44,14 @@ pub struct AsyncBetaReader<R: AsyncRandomAccess> {
     manifest: BetaManifest,
     /// Fast lookup: chunk hash → index into chunk_table
     chunk_index: HashMap<[u8; 32], usize>,
+    /// Fast lookup: file_id → index into manifest.files
+    file_index: HashMap<String, usize>,
     /// Thread-safe block cache using single-flight pattern (OnceCell).
     /// Prevents the Thundering Herd problem: if 10 tasks request the same
     /// block concurrently, only the first one fetches it; the rest await.
-    /// Bounded to MAX_CACHED_BLOCKS entries to prevent OOM.
+    /// Bounded to max_cached_blocks entries to prevent OOM.
     block_cache: Mutex<BlockCache>,
+    max_cached_blocks: usize,
     /// Decoded Zstd dictionary for decompression (if archive was built with one).
     dictionary: Option<Vec<u8>>,
     /// Lock-free performance counters for cache hits, misses, bytes streamed, etc.
@@ -63,7 +66,7 @@ struct BlockCache {
 
 impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     /// Open an archive from an async random access source (e.g. HTTP server).
-    pub async fn open(source: R) -> io::Result<Self> {
+    pub async fn open(source: R, max_cached_blocks: Option<usize>) -> io::Result<Self> {
         // 1. Read 32-byte header
         let header_buf = source.read_at(0, HEADER_SIZE).await?;
         let header_array: [u8; HEADER_SIZE] = header_buf
@@ -120,15 +123,26 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             .map(|(i, c)| (c.hash, i))
             .collect();
 
+        let file_index: HashMap<String, usize> = manifest
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id.clone(), i))
+            .collect();
+
+        let cache_limit = max_cached_blocks.unwrap_or(DEFAULT_MAX_CACHED_BLOCKS);
+
         Ok(Self {
             source,
             header,
             manifest,
             chunk_index,
+            file_index,
             block_cache: Mutex::new(BlockCache {
                 entries: HashMap::new(),
                 order: Vec::new(),
             }),
+            max_cached_blocks: cache_limit,
             dictionary,
             metrics: Metrics::new(),
         })
@@ -155,7 +169,8 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         let mut offsets = Vec::new();
         let mut seen = HashSet::new();
         for file_id in upcoming_file_ids {
-            if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == *file_id) {
+            if let Some(&idx) = self.file_index.get(*file_id) {
+                let file_record = &self.manifest.files[idx];
                 for chunk_hash in &file_record.chunks {
                     if let Some(&idx) = self.chunk_index.get(chunk_hash) {
                         let offset = self.manifest.chunk_table[idx].offset;
@@ -176,7 +191,8 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     /// Retrieve the physical block offset of the first chunk of a file.
     /// Useful for curriculum-aware sorting and block locality optimization.
     pub fn get_file_block_offset(&self, file_id: &str) -> Option<u64> {
-        if let Some(file_record) = self.manifest.files.iter().find(|f| f.id == file_id) {
+        if let Some(&idx) = self.file_index.get(file_id) {
+            let file_record = &self.manifest.files[idx];
             if let Some(chunk_hash) = file_record.chunks.first() {
                 if let Some(&idx) = self.chunk_index.get(chunk_hash) {
                     return Some(self.manifest.chunk_table[idx].offset);
@@ -190,12 +206,11 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     pub async fn read_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
         self.metrics.record_file_read();
 
-        let file_record = self
-            .manifest
-            .files
-            .iter()
-            .find(|f| f.id == file_id)
+        let idx = self
+            .file_index
+            .get(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest"))?;
+        let file_record = &self.manifest.files[*idx];
 
         let expected_size = file_record.original_size as usize;
 
@@ -254,7 +269,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
 
             // Evict oldest block if cache is full
             #[allow(clippy::collapsible_if)]
-            if cache.entries.len() >= MAX_CACHED_BLOCKS
+            if cache.entries.len() >= self.max_cached_blocks
                 && !cache.entries.contains_key(&block_offset)
             {
                 if let Some(oldest) = cache.order.first().copied() {
@@ -343,7 +358,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
 
             // WARN-4 fix: Evict oldest block if cache is full
             #[allow(clippy::collapsible_if)]
-            if cache.entries.len() >= MAX_CACHED_BLOCKS
+            if cache.entries.len() >= self.max_cached_blocks
                 && !cache.entries.contains_key(&block_offset)
             {
                 if let Some(oldest) = cache.order.first().copied() {

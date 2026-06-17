@@ -648,8 +648,18 @@ class NRACloudDataset(Dataset):
                 pass
         self.prefetch_lookahead = prefetch_lookahead
         
+        # Calculate dynamic RAM cache size for cloud archives
+        self.max_cache_blocks = None
+        try:
+            import psutil
+            available_ram_mb = psutil.virtual_memory().available / (1024 * 1024)
+            suggested_blocks = int((available_ram_mb * 0.15) / 4.0)
+            self.max_cache_blocks = max(64, min(512, suggested_blocks))
+        except Exception:
+            pass
+
         # Initialize once to fetch manifest/file list
-        temp_archive = nra.CloudArchive(url)
+        temp_archive = nra.CloudArchive(url, self.max_cache_blocks)
         self.file_ids = temp_archive.file_ids()
         self._archive = None
         self._markov_predictor = None
@@ -676,7 +686,7 @@ class NRACloudDataset(Dataset):
     def _get_archive(self) -> nra.CloudArchive:
         """Process-safe archive accessor (lazy initialization)."""
         if self._archive is None:
-            self._archive = nra.CloudArchive(self.url)
+            self._archive = nra.CloudArchive(self.url, self.max_cache_blocks)
         return self._archive
 
     def _get_markov_predictor(self) -> nra.MarkovChainPredictor:
@@ -908,6 +918,16 @@ class NRAIterableDataset(IterableDataset):
         import threading
         self._lock = threading.RLock()
         
+        self.is_cloud = source.startswith(("http://", "https://"))
+
+        # Enforce block_window shuffle mode for cloud archives to avoid Cache Thrashing
+        if self.is_cloud and shuffle_mode == "global":
+            logger.warning(
+                "shuffle_mode='global' on a remote cloud archive is highly inefficient "
+                "due to Cache Thrashing. Switching default to 'block_window' with window_size=8."
+            )
+            shuffle_mode = "block_window"
+        
         if shuffle_mode not in ("global", "block_window", None):
             raise ValueError(f"Invalid shuffle_mode: {shuffle_mode}. Choose from 'global', 'block_window', or None.")
         self.shuffle_mode = shuffle_mode
@@ -924,11 +944,21 @@ class NRAIterableDataset(IterableDataset):
         self.prefetch_lookahead = prefetch_lookahead
         self.return_tensors = return_tensors
         
-        self.is_cloud = source.startswith(("http://", "https://"))
-        
+        # Calculate dynamic RAM cache size for cloud archives
+        self.max_cache_blocks = None
+        if self.is_cloud:
+            try:
+                import psutil
+                available_ram_mb = psutil.virtual_memory().available / (1024 * 1024)
+                suggested_blocks = int((available_ram_mb * 0.15) / 4.0)
+                self.max_cache_blocks = max(64, min(512, suggested_blocks))
+                logger.info(f"Dynamically set max_cache_blocks = {self.max_cache_blocks} (RAM-bound)")
+            except Exception:
+                pass
+
         # Read the file list once in the main process to establish dataset size
         if self.is_cloud:
-            temp_archive = nra.CloudArchive(source)
+            temp_archive = nra.CloudArchive(source, self.max_cache_blocks)
         else:
             temp_archive = nra.BetaArchive(source, use_io_uring=self.use_io_uring)
             
@@ -1032,7 +1062,7 @@ class NRAIterableDataset(IterableDataset):
         """Lazy worker-safe initialization."""
         if self._archive is None:
             if self.is_cloud:
-                self._archive = nra.CloudArchive(self.source)
+                self._archive = nra.CloudArchive(self.source, self.max_cache_blocks)
             else:
                 self._archive = nra.BetaArchive(self.source, use_io_uring=self.use_io_uring)
                 if self.decryption_key is not None:

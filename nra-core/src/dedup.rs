@@ -93,7 +93,17 @@ fn is_compressed_file(file_name: &str) -> bool {
     lower.ends_with(".zip") ||
     lower.ends_with(".gz") ||
     lower.ends_with(".tgz") ||
-    lower.ends_with(".tar.gz")
+    lower.ends_with(".tar.gz") ||
+    lower.ends_with(".flac") ||
+    lower.ends_with(".mp3") ||
+    lower.ends_with(".aac") ||
+    lower.ends_with(".heic") ||
+    lower.ends_with(".avif") ||
+    lower.ends_with(".zst") ||
+    lower.ends_with(".bz2") ||
+    lower.ends_with(".xz") ||
+    lower.ends_with(".lz4") ||
+    lower.ends_with(".br")
 }
 
 pub fn chunk_data_raw(file_id: &str, data: &[u8]) -> (FileRecipe, Vec<Chunk>) {

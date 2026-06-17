@@ -25,6 +25,7 @@ impl HttpRandomAccess {
     pub fn new(url: &str) -> Self {
         let client = Client::builder()
             .no_proxy()
+            .timeout(std::time::Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {

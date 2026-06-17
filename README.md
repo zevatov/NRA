@@ -5,7 +5,7 @@
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.0-brightgreen)](https://pypi.org/project/nra/2.5.0/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.2-brightgreen)](https://pypi.org/project/nra/2.5.2/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -18,7 +18,7 @@
 ```python
 import nra
 
-# Connect to a 5 GB dataset on Hugging Face. Downloads: 0 bytes.
+# Connect to a 5 GB dataset on Hugging Face. On-Demand Cloud Streaming.
 archive = nra.CloudArchive("https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra")
 image = archive.read_file("images/pizza/1001116.jpg")  # ⚡ Streamed in 150ms
 ```
@@ -35,7 +35,7 @@ image = archive.read_file("images/pizza/1001116.jpg")  # ⚡ Streamed in 150ms
 | Random file access | ❌ O(n) | ⚠️ Slow | ⚠️ Row-based | ✅ O(1) |
 | Deduplication | ❌ | ❌ | ❌ | ✅ 4-8x savings |
 | Encryption (AES-256) | ❌ | ⚠️ Weak | ❌ | ✅ Per-block |
-| Time to first batch (5 GB) | ~7 min | ~7 min | ~2 min | **0.6 sec** |
+| Time to first batch (5 GB) | ~7 min | ~7 min | ~2 min | **10-40 sec (Manifest build)** |
 
 NRA is a **Rust-native binary format** that replaces `tar.gz` and `zip` for the AI era. It combines Content-Defined Chunking (CDC) deduplication, Zstd solid-block compression, B+ Tree indexing, and HTTP Range streaming — so your GPU never waits for data.
 
@@ -49,7 +49,7 @@ We ran a stress test on 60,000 small files (CIFAR-10) on Mac OS:
 | :--- | :---: | :---: |
 | 🛑 **Tar.gz** | 38.0 seconds | ~30 minutes (Requires full download) |
 | 🛑 **ZIP** | 13.4 seconds | Impossible (Requires full download) |
-| 🏆 **NRA** | **3.3 seconds** (11.5x faster) | **150 milliseconds** (Zero-Download) |
+| 🏆 **NRA** | **3.3 seconds** (11.5x faster) | **10-40 seconds** (Manifest fetch & index build) |
 
 NRA extracts 100% of your CPU's multi-core power (thanks to Rust Rayon) and glues files into 4MB Solid blocks, guaranteeing instant O(1) random access.
 

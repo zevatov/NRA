@@ -152,6 +152,8 @@ pub struct BetaReader {
     #[allow(dead_code)]
     ebpf_prefetcher: std::sync::Mutex<Option<crate::ebpf_prefetcher::EbpfPrefetcher>>,
     io_uring_reader: Option<crate::io_uring_reader::IoUringReader>,
+    /// Fast lookup: block_offset -> index in chunk_table
+    offset_to_chunk: std::sync::OnceLock<HashMap<u64, usize>>,
 }
 
 /// Maximum number of decompressed blocks to keep in cache.
@@ -389,6 +391,7 @@ impl BetaReader {
             vector_index: std::sync::RwLock::new(None),
             ebpf_prefetcher: std::sync::Mutex::new(None),
             io_uring_reader: None,
+            offset_to_chunk: std::sync::OnceLock::new(),
         };
 
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -451,6 +454,32 @@ impl BetaReader {
             } else {
                 unreachable!("Manifest should be initialized during open for legacy v1/v2")
             }
+        })
+    }
+
+    /// Helper to look up block size, crc and encryption status by block offset.
+    pub fn get_block_info(&self, block_offset: u64) -> io::Result<(usize, u32, bool)> {
+        let manifest = self.manifest();
+        if let Some(&idx) = self.offset_to_chunk().get(&block_offset) {
+            let c = &manifest.chunk_table[idx];
+            let encrypted = manifest.summary.encrypted || self.decryption_key.read().unwrap().is_some();
+            return Ok((c.compressed_size as usize, c.crc32, encrypted));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No block found at offset {}", block_offset),
+        ))
+    }
+
+    /// Fast lookup: block_offset -> index in chunk_table
+    pub fn offset_to_chunk(&self) -> &HashMap<u64, usize> {
+        self.offset_to_chunk.get_or_init(|| {
+            self.manifest()
+                .chunk_table
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.offset, i))
+                .collect()
         })
     }
 
@@ -620,41 +649,7 @@ impl BetaReader {
 
     /// Helper to look up the compressed size of a block from its offset in the archive.
     pub fn get_block_compressed_size(&self, block_offset: u64) -> Option<usize> {
-        if let Some((offset, size)) = self.flat_manifest_bytes {
-            let manifest_buf = &self.mmap[offset..offset + size];
-            if manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6) {
-                for c in &self.manifest().chunk_table {
-                    if c.offset == block_offset {
-                        return Some(c.compressed_size as usize);
-                    }
-                }
-            } else {
-                let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
-                let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-                let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
-                let record_size = if is_v4 || is_v5 { 64 } else { 72 };
-                let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
-                let num_records = records_size / record_size;
-                
-                for i in 0..num_records {
-                    let rec_offset = header_offset + i * record_size;
-                    let b_offset = u64::from_le_bytes(manifest_buf[rec_offset + 32..rec_offset + 40].try_into().unwrap());
-                    if b_offset == block_offset {
-                        let comp_size = u32::from_le_bytes(manifest_buf[rec_offset + 48..rec_offset + 52].try_into().unwrap()) as usize;
-                        return Some(comp_size);
-                    }
-                }
-            }
-        } else {
-            if let Some(manifest) = self.manifest_lazy.get() {
-                for c in &manifest.chunk_table {
-                    if c.offset == block_offset {
-                        return Some(c.compressed_size as usize);
-                    }
-                }
-            }
-        }
-        None
+        self.get_block_info(block_offset).ok().map(|(size, _, _)| size)
     }
 
     pub fn find_block_offset_for_file_offset(&self, file_offset: u64) -> Option<u64> {
@@ -1045,52 +1040,7 @@ impl BetaReader {
 
     /// Ensure a block at the given offset is loaded and decompressed in the cache.
     pub fn ensure_block_loaded(&self, block_offset: u64) -> io::Result<()> {
-        let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
-            let manifest_buf = &self.mmap[offset..offset + size];
-            if manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6) {
-                let mut found = None;
-                for c in &self.manifest().chunk_table {
-                    if c.offset == block_offset {
-                        let encrypted = self.decryption_key.read().unwrap().is_some();
-                        found = Some((c.compressed_size as usize, c.crc32, encrypted));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("No block found at offset {}", block_offset))
-                })?
-            } else {
-                let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
-                let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-                let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
-                let record_size = if is_v4 || is_v5 { 64 } else { 72 };
-                let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
-                let num_records = records_size / record_size;
-                
-                let mut found = None;
-                for i in 0..num_records {
-                    let rec_offset = header_offset + i * record_size;
-                    let b_offset = u64::from_le_bytes(manifest_buf[rec_offset+32..rec_offset+40].try_into().unwrap());
-                    if b_offset == block_offset {
-                        let compressed_size = u32::from_le_bytes(manifest_buf[rec_offset+48..rec_offset+52].try_into().unwrap()) as usize;
-                        let crc32 = u32::from_le_bytes(manifest_buf[rec_offset+52..rec_offset+56].try_into().unwrap());
-                        let flags = u32::from_le_bytes(manifest_buf[rec_offset+56..rec_offset+60].try_into().unwrap());
-                        found = Some((compressed_size, crc32, (flags & 0x100) != 0));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("No block found at offset {}", block_offset))
-                })?
-            }
-        } else {
-            let manifest = self.manifest();
-            let c = manifest.chunk_table.iter().find(|c| c.offset == block_offset).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("No block found at offset {}", block_offset))
-            })?;
-            (c.compressed_size as usize, c.crc32, manifest.summary.encrypted)
-        };
-
+        let (compressed_size, expected_crc, encrypted) = self.get_block_info(block_offset)?;
         self.get_or_load_block(block_offset, compressed_size, expected_crc, encrypted)?;
         Ok(())
     }
@@ -1709,60 +1659,7 @@ impl BetaReader {
     }
 
     pub fn get_block_info_and_compressed_data(&self, block_offset: u64) -> io::Result<(Vec<u8>, u32, bool)> {
-        let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
-            let manifest_buf = &self.mmap[offset..offset + size];
-            if manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6) {
-                let mut found = None;
-                for c in &self.manifest().chunk_table {
-                    if c.offset == block_offset {
-                        let encrypted = self.decryption_key.read().unwrap().is_some();
-                        found = Some((c.compressed_size as usize, c.crc32, encrypted));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("No block found for block offset {}", block_offset),
-                    )
-                })?
-            } else {
-                let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
-                let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-                let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
-                let record_size = if is_v4 || is_v5 { 64 } else { 72 };
-                let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
-                let num_records = records_size / record_size;
-                
-                let mut found = None;
-                for i in 0..num_records {
-                    let rec_offset = header_offset + i * record_size;
-                    let b_offset = u64::from_le_bytes(manifest_buf[rec_offset+32..rec_offset+40].try_into().unwrap());
-                    if b_offset == block_offset {
-                        let compressed_size = u32::from_le_bytes(manifest_buf[rec_offset+48..rec_offset+52].try_into().unwrap()) as usize;
-                        let crc32 = u32::from_le_bytes(manifest_buf[rec_offset+52..rec_offset+56].try_into().unwrap());
-                        let flags = u32::from_le_bytes(manifest_buf[rec_offset+56..rec_offset+60].try_into().unwrap());
-                        found = Some((compressed_size, crc32, (flags & 0x100) != 0));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("No block found for block offset {}", block_offset),
-                    )
-                })?
-            }
-        } else {
-            let manifest = self.manifest();
-            let c = manifest.chunk_table.iter().find(|c| c.offset == block_offset).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("No block found for block offset {}", block_offset),
-                )
-            })?;
-            (c.compressed_size as usize, c.crc32, manifest.summary.encrypted)
-        };
+        let (compressed_size, expected_crc, encrypted) = self.get_block_info(block_offset)?;
 
         let end_offset = block_offset as usize + compressed_size;
         if end_offset > self.mmap.len() {
@@ -1776,61 +1673,7 @@ impl BetaReader {
     }
 
     pub fn read_block_decompressed(&self, block_offset: u64) -> io::Result<Arc<Vec<u8>>> {
-        let (compressed_size, expected_crc, encrypted) = if let Some((offset, size)) = self.flat_manifest_bytes {
-            let manifest_buf = &self.mmap[offset..offset + size];
-            if manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6) {
-                let mut found = None;
-                for c in &self.manifest().chunk_table {
-                    if c.offset == block_offset {
-                        let encrypted = self.decryption_key.read().unwrap().is_some();
-                        found = Some((c.compressed_size as usize, c.crc32, encrypted));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("No block found for block offset {}", block_offset),
-                    )
-                })?
-            } else {
-                let is_v5 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
-                let is_v4 = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4);
-                let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
-                let record_size = if is_v4 || is_v5 { 64 } else { 72 };
-                let records_size = u32::from_le_bytes(manifest_buf[28..32].try_into().unwrap()) as usize;
-                let num_records = records_size / record_size;
-                
-                let mut found = None;
-                for i in 0..num_records {
-                    let rec_offset = header_offset + i * record_size;
-                    let b_offset = u64::from_le_bytes(manifest_buf[rec_offset+32..rec_offset+40].try_into().unwrap());
-                    if b_offset == block_offset {
-                        let compressed_size = u32::from_le_bytes(manifest_buf[rec_offset+48..rec_offset+52].try_into().unwrap()) as usize;
-                        let crc32 = u32::from_le_bytes(manifest_buf[rec_offset+52..rec_offset+56].try_into().unwrap());
-                        let flags = u32::from_le_bytes(manifest_buf[rec_offset+56..rec_offset+60].try_into().unwrap());
-                        found = Some((compressed_size, crc32, (flags & 0x100) != 0));
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("No block found for block offset {}", block_offset),
-                    )
-                })?
-            }
-        } else {
-            let manifest = self.manifest();
-            let c = manifest.chunk_table.iter().find(|c| c.offset == block_offset).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("No block found for block offset {}", block_offset),
-                )
-            })?;
-            (c.compressed_size as usize, c.crc32, manifest.summary.encrypted)
-        };
-
+        let (compressed_size, expected_crc, encrypted) = self.get_block_info(block_offset)?;
         self.get_or_load_block(block_offset, compressed_size, expected_crc, encrypted)
     }
 
@@ -1994,11 +1837,32 @@ mod tests {
     fn test_poincare_prefetch() {
         let dir = temp_archive_path("nra_poincare_prefetch");
 
+        let mut dummy_data = Vec::with_capacity(9_000_000);
+        let mut seed: u32 = 42;
+        for _ in 0..9_000_000 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            dummy_data.push((seed >> 16) as u8);
+        }
+        let mut dog_data = Vec::with_capacity(250_000);
+        let mut seed_dog: u32 = 43;
+        for _ in 0..250_000 {
+            seed_dog = seed_dog.wrapping_mul(1103515245).wrapping_add(12345);
+            dog_data.push((seed_dog >> 16) as u8);
+        }
+
+        let mut car_data = Vec::with_capacity(250_000);
+        let mut seed_car: u32 = 44;
+        for _ in 0..250_000 {
+            seed_car = seed_car.wrapping_mul(1103515245).wrapping_add(12345);
+            car_data.push((seed_car >> 16) as u8);
+        }
+
         let mut writer = BetaWriter::new();
         writer.set_name("Poincare Test Archive");
-        writer.add_file("cat.png", &vec![0x11; 4200000]);
-        writer.add_file("dog.png", &vec![0x22; 4200000]);
-        writer.add_file("car.png", &vec![0x33; 4200000]);
+        writer.add_file("cat.png", &vec![0x11; 250_000]);
+        writer.add_file("dummy.bin", &dummy_data);
+        writer.add_file("dog.png", &dog_data);
+        writer.add_file("car.png", &car_data);
         writer.save(&dir).unwrap();
 
         let reader = BetaReader::open(&dir).unwrap();
