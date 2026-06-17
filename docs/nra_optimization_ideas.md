@@ -54,7 +54,7 @@
 | 13 | **madvise Precognition** | Нейронаука (предсказательное кодирование) | TLB misses **-97%**, throughput **+14-25%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 14 | **Photon Pipeline (Zero-Copy)** | Физика (фотон без массы) | RAM **-66%**, throughput **+20-40%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 15 | **DNA Codon Packing** | Генетика (оперонная группировка) | Ratio **+15-30%**, CPU **-30-50%** | `[x] ВЫПОЛНЕНО (v2.0)` |
-| 16 | **Gravitational Lensing Layout** | Астрофизика (гравитац. линзирование) | Cache hits **+30-60%** при shuffle | `[ ] НЕ НАЧАТО` |
+| 16 | **Gravitational Lensing Layout** | Астрофизика (гравитац. линзирование) | Cache hits **+30-60%** при shuffle | `[x] ВЫПОЛНЕНО (v2.1)` |
 | 17 | **Quantum Superposition Buffer** | Квантовая механика (суперпозиция) | Cache hit rate **>98%**, I/O Wait **→ 0** | `[x] ВЫПОЛНЕНО (v2.1)` |
 | 18 | **LZ4 Hot-Swap** | Формула 1 (смена шин по погоде) | Decompress **+300-500%** | `[x] ВЫПОЛНЕНО (v2.0)` |
 | 19 | **Uncompressed Hot Tier** | Термодинамика (энтропийный предел) | Throughput **+100-200%** | `[x] ВЫПОЛНЕНО (v2.1)` |

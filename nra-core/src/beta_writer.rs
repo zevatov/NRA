@@ -86,6 +86,10 @@ impl BetaWriter {
         self.zstd_level = level;
     }
 
+    pub fn set_dictionary(&mut self, dict: Vec<u8>) {
+        self.dictionary = Some(dict);
+    }
+
     pub fn train_dictionary(&mut self, max_dict_size: usize) -> Result<(), std::io::Error> {
         let mut samples = Vec::new();
         let mut total_size = 0;

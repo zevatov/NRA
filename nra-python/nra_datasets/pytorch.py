@@ -11,7 +11,7 @@ import math
 import random
 import logging
 import warnings
-from typing import Callable, Optional, Union, Dict, Any, Tuple
+from typing import Callable, Optional, Union, Dict, Any, Tuple, List
 
 import torch
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
@@ -43,6 +43,71 @@ def _safe_bytes(data: Any) -> bytes:
         pass
     return bytes(data)
 
+def _apply_lensing_order(file_ids: List[str], lensing_order: Union[List[int], List[str]]) -> List[str]:
+    """
+    Apply a custom lensing layout order to the file IDs.
+    """
+    if not lensing_order:
+        return file_ids
+    
+    import numpy as np
+    # If it's a list of indices (integers)
+    if isinstance(lensing_order[0], (int, np.integer)):
+        new_file_ids = []
+        for idx in lensing_order:
+            if 0 <= idx < len(file_ids):
+                new_file_ids.append(file_ids[idx])
+        # Append any missing files that were not in lensing_order
+        set_new = set(new_file_ids)
+        for fid in file_ids:
+            if fid not in set_new:
+                new_file_ids.append(fid)
+        return new_file_ids
+    else:
+        # It's a list of file ID strings
+        lensing_set = set(lensing_order)
+        # Find any files that exist in dataset but not in lensing_order, to append them at the end
+        missing = [fid for fid in file_ids if fid not in lensing_set]
+        # Keep only the ones in lensing_order that are actually in the dataset
+        dataset_set = set(file_ids)
+        valid_order = [fid for fid in lensing_order if fid in dataset_set]
+        return valid_order + missing
+
+def _enable_lensing(file_ids: List[str], embeddings: Union[str, Dict[str, List[float]]], grid_power: int = 16) -> List[str]:
+    """
+    Compute lensing order from embeddings (either a JSON file path or a dictionary)
+    and return the reordered file IDs.
+    """
+    # If it's a string, treat as path to JSON file
+    if isinstance(embeddings, str):
+        try:
+            import json
+            with open(embeddings, 'r') as f:
+                emb_dict = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to load embeddings JSON in enable_lensing: {e}")
+            return file_ids
+    elif isinstance(embeddings, dict):
+        emb_dict = embeddings
+    else:
+        raise TypeError("embeddings must be a file path string or a dictionary")
+    
+    if HAS_RUST and hasattr(nra, 'compute_lensing_order'):
+        try:
+            sorted_fids = nra.compute_lensing_order(file_ids, emb_dict, grid_power)
+            return _apply_lensing_order(file_ids, sorted_fids)
+        except Exception as e:
+            logger.warning(f"Rust compute_lensing_order failed: {e}, falling back to python Sorter")
+            
+    # Fallback to python lensing Sorter
+    try:
+        from .lensing import GravitationalLensingSorter
+        sorted_fids = GravitationalLensingSorter.sort_by_lensing(file_ids, emb_dict, order=grid_power)
+        return _apply_lensing_order(file_ids, sorted_fids)
+    except Exception as e:
+        logger.error(f"Failed to compute lensing order via Python GravitationalLensingSorter: {e}")
+        return file_ids
+
 class NRAMapDataset(Dataset):
     """
     Map-style PyTorch Dataset for local NRA BETA archives.
@@ -69,7 +134,8 @@ class NRAMapDataset(Dataset):
         use_gpu_decompress: bool = False,
         use_ebpf: bool = False,
         device_id: int = 0,
-        decryption_key: Optional[Union[bytes, list]] = None
+        decryption_key: Optional[Union[bytes, list]] = None,
+        lensing_order: Optional[Union[List[int], List[str]]] = None
     ):
         """
         Initialize the local NRA dataset.
@@ -110,6 +176,22 @@ class NRAMapDataset(Dataset):
         self._archive = None  # Process-local cache
         self._markov_predictor = None
         self._access_counts = {}
+
+        if lensing_order is not None:
+            self.apply_lensing_order(lensing_order)
+
+    def apply_lensing_order(self, lensing_order: Union[List[int], List[str]]):
+        """
+        Apply a custom lensing layout order to the file IDs.
+        """
+        self.file_ids = _apply_lensing_order(self.file_ids, lensing_order)
+
+    def enable_lensing(self, embeddings: Union[str, Dict[str, List[float]]], grid_power: int = 16):
+        """
+        Compute lensing order from embeddings (either a JSON file path or a dictionary)
+        and apply it to this dataset.
+        """
+        self.file_ids = _enable_lensing(self.file_ids, embeddings, grid_power)
 
     def set_epoch(self, epoch: int):
         """
@@ -425,7 +507,8 @@ class NRACloudDataset(Dataset):
         prefetch_lookahead: int = 16,
         return_tensors: bool = False,
         holographic_ratio: Optional[float] = None,
-        adaptive_relativistic_balance: bool = True
+        adaptive_relativistic_balance: bool = True,
+        lensing_order: Optional[Union[List[int], List[str]]] = None
     ):
         """
         Initialize the Cloud NRA dataset.
@@ -464,6 +547,22 @@ class NRACloudDataset(Dataset):
         self._archive = None
         self._markov_predictor = None
         self._access_counts = {}
+
+        if lensing_order is not None:
+            self.apply_lensing_order(lensing_order)
+
+    def apply_lensing_order(self, lensing_order: Union[List[int], List[str]]):
+        """
+        Apply a custom lensing layout order to the file IDs.
+        """
+        self.file_ids = _apply_lensing_order(self.file_ids, lensing_order)
+
+    def enable_lensing(self, embeddings: Union[str, Dict[str, List[float]]], grid_power: int = 16):
+        """
+        Compute lensing order from embeddings (either a JSON file path or a dictionary)
+        and apply it to this dataset.
+        """
+        self.file_ids = _enable_lensing(self.file_ids, embeddings, grid_power)
 
     def _get_archive(self) -> nra.CloudArchive:
         """Process-safe archive accessor (lazy initialization)."""
@@ -655,7 +754,8 @@ class NRAIterableDataset(IterableDataset):
         use_gpu_decompress: bool = False,
         use_ebpf: bool = False,
         device_id: int = 0,
-        decryption_key: Optional[Union[bytes, list]] = None
+        decryption_key: Optional[Union[bytes, list]] = None,
+        lensing_order: Optional[Union[List[int], List[str]]] = None
     ):
         """
         Initialize the Iterable NRA dataset.
@@ -718,6 +818,26 @@ class NRAIterableDataset(IterableDataset):
         import sys
         self.hardware_layer = self._detect_hardware_layer()
         logger.info(f"NRA Hardware-Aware Cascade (Iterable): Selected layer -> {self.hardware_layer}")
+
+        if lensing_order is not None:
+            self.apply_lensing_order(lensing_order)
+
+    def apply_lensing_order(self, lensing_order: Union[List[int], List[str]]):
+        """
+        Apply a custom lensing layout order to the file IDs.
+        """
+        self.file_ids = _apply_lensing_order(self.file_ids, lensing_order)
+        # Re-initialize deterministic sampler with the new length (or just keep it if same)
+        self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
+
+    def enable_lensing(self, embeddings: Union[str, Dict[str, List[float]]], grid_power: int = 16):
+        """
+        Compute lensing order from embeddings (either a JSON file path or a dictionary)
+        and apply it to this dataset.
+        """
+        self.file_ids = _enable_lensing(self.file_ids, embeddings, grid_power)
+        # Re-initialize deterministic sampler
+        self._sampler = nra.DeterministicSampler(self.seed, len(self.file_ids))
 
     def set_epoch(self, epoch: int):
         """

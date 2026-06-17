@@ -1876,12 +1876,14 @@ impl BetaReader {
 
 impl Drop for BetaReader {
     fn drop(&mut self) {
-        // Increment version to signal background thread to exit immediately
+        // Signal background thread to exit immediately
         self.prefetch_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Join the background thread if it exists
+        // Join the background thread if it exists and we are not on it
         if let Ok(mut lock) = self.prefetch_thread.lock() {
             if let Some(handle) = lock.take() {
-                let _ = handle.join();
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
             }
         }
         // Invalidate thread-local cache for this reader instance to prevent address-reuse collisions

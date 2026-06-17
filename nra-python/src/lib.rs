@@ -7,7 +7,6 @@ use nra_core::codec::Codec as CoreCodec;
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 #[pyclass]
 pub struct NraBuffer {
@@ -138,9 +137,6 @@ impl Archive {
 #[pyclass]
 pub struct BetaArchive {
     inner: Arc<BetaReader>,
-    /// BUG 6 FIX: Store the prefetch thread handle so we can join it before spawning
-    /// a new one, preventing thread leaks on repeated set_prefetch_schedule() calls.
-    prefetch_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[pymethods]
@@ -151,7 +147,6 @@ impl BetaArchive {
             .map_err(|e| PyIOError::new_err(format!("Failed to open BETA archive: {}", e)))?;
         Ok(Self {
             inner: Arc::new(reader),
-            prefetch_thread: Mutex::new(None),
         })
     }
 
@@ -314,63 +309,7 @@ impl BetaArchive {
     /// This runs background prefetching and decompression for local archives.
     /// BUG 6 FIX: Joins any existing prefetch thread before spawning a new one.
     pub fn set_prefetch_schedule(&self, upcoming_file_ids: Vec<String>) {
-        // BUG 6 FIX: Join any existing prefetch thread to prevent thread leaks.
-        if let Ok(mut guard) = self.prefetch_thread.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
-            }
-        }
-
-        let inner = self.inner.clone();
-        
-        // 1. Store schedule in the reader
-        inner.set_prefetch_schedule(upcoming_file_ids);
-
-        // 2. Spawn background worker thread and store the handle
-        let handle = std::thread::spawn(move || {
-            loop {
-                // Check if reader is dropped (strong_count <= 1)
-                if Arc::strong_count(&inner) <= 1 {
-                    break;
-                }
-
-                // 2a. Get the next block offset to prefetch and compressed data/info
-                let prefetch_job = if let Some(offset) = inner.next_prefetch_offset() {
-                    match inner.get_block_info_and_compressed_data(offset) {
-                        Ok((compressed, crc, encrypted)) => {
-                            let (key, dict) = inner.get_decryption_key_and_dict();
-                            Some((offset, compressed, crc, encrypted, key, dict))
-                        }
-                        Err(_) => {
-                            inner.cancel_prefetch(offset);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                // 2b. If we have a job, decompress outside the lock!
-                if let Some((offset, compressed, crc, encrypted, key, dict)) = prefetch_job {
-                    match BetaReader::decompress_block_data(&compressed, crc, encrypted, key, dict.as_deref()) {
-                        Ok(decompressed) => {
-                            inner.insert_prefetched_block(offset, decompressed);
-                        }
-                        Err(_) => {
-                            inner.cancel_prefetch(offset);
-                        }
-                    }
-                } else {
-                    // No job, sleep briefly before checking again
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        });
-
-        // Store the handle for later joining
-        if let Ok(mut guard) = self.prefetch_thread.lock() {
-            *guard = Some(handle);
-        }
+        self.inner.set_prefetch_schedule(upcoming_file_ids);
     }
 
     pub fn metrics(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -1141,6 +1080,76 @@ pub fn delta_pack(archive_path: &str, new_files: Vec<(String, Vec<u8>)>) -> PyRe
         .map_err(|e| PyIOError::new_err(format!("Delta pack failed: {}", e)))
 }
 
+#[pyfunction]
+pub fn compute_lensing_order(
+    file_ids: Vec<String>,
+    embeddings: std::collections::HashMap<String, Vec<f32>>,
+    grid_power: u32,
+) -> PyResult<Vec<String>> {
+    let sorted = nra_core::lensing::sort_by_lensing(&file_ids, &embeddings, grid_power);
+    Ok(sorted)
+}
+
+#[pyfunction]
+pub fn repack_with_lensing(
+    input_path: &str,
+    output_path: &str,
+    embeddings_json_path: &str,
+) -> PyResult<()> {
+    // 1. Open input archive
+    let reader = nra_core::beta_reader::BetaReader::open(input_path)
+        .map_err(|e| PyIOError::new_err(format!("Failed to open input archive: {}", e)))?;
+    
+    // 2. Load embeddings from JSON
+    let embeddings_file = std::fs::File::open(embeddings_json_path)
+        .map_err(|e| PyIOError::new_err(format!("Failed to open embeddings JSON: {}", e)))?;
+    let embeddings: std::collections::HashMap<String, Vec<f32>> = serde_json::from_reader(embeddings_file)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse embeddings JSON: {}", e)))?;
+    
+    // 3. Get and sort file IDs
+    let file_ids = reader.file_ids();
+    let sorted_file_ids = nra_core::lensing::sort_by_lensing(&file_ids, &embeddings, 16);
+    
+    // 4. Create a new archive with sorted file IDs
+    let mut writer = nra_core::beta_writer::BetaWriter::new();
+    writer.set_name(&format!("Lensing Sorted Archive ({})", reader.manifest().summary.name));
+    
+    // Copy compression settings dynamically from the first block
+    let default_codec = if let Some(first_chunk) = reader.manifest().chunk_table.first() {
+        if (first_chunk.offset as usize) < reader.mmap.len() {
+            let tag = reader.mmap[first_chunk.offset as usize];
+            nra_core::codec::Codec::from_tag(tag).unwrap_or(nra_core::codec::Codec::Zstd)
+        } else {
+            nra_core::codec::Codec::Zstd
+        }
+    } else {
+        nra_core::codec::Codec::Zstd
+    };
+    writer.set_codec(default_codec);
+    writer.set_zstd_level(3); // Default Zstd compression level
+    
+    let (key_opt, dict_opt) = reader.get_decryption_key_and_dict();
+    if let Some(key) = key_opt {
+        writer.set_encryption_key(key);
+    }
+    if let Some(dict) = dict_opt {
+        writer.set_dictionary(dict);
+    }
+    
+    // Add files in sorted order
+    for file_id in sorted_file_ids {
+        let data = reader.read_file(&file_id)
+            .map_err(|e| PyIOError::new_err(format!("Failed to read file '{}' from input archive: {}", file_id, e)))?;
+        writer.add_file(&file_id, &data);
+    }
+    
+    // Save to output
+    writer.save(output_path)
+        .map_err(|e| PyIOError::new_err(format!("Failed to save output archive: {}", e)))?;
+        
+    Ok(())
+}
+
 /// A Python module implemented in Rust.
 #[pymodule]
 fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1160,6 +1169,8 @@ fn nra(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(delta_pack, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_archive_hot, m)?)?;
     m.add_function(wrap_pyfunction!(decompress_batch_gpu, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_lensing_order, m)?)?;
+    m.add_function(wrap_pyfunction!(repack_with_lensing, m)?)?;
     Ok(())
 }
 

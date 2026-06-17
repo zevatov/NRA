@@ -14,6 +14,7 @@ nra-core = { path = "../nra-core" }
 pyo3 = { workspace = true, features = ["extension-module"] }
 anyhow.workspace = true
 nra-registry = { path = "../nra-registry" }
+serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

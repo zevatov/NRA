@@ -20,7 +20,7 @@ graph LR
     
     style V2 fill:#f59e0b
     style V201 fill:#22c55e
-    style V210 fill:#3b82f6
+    style V210 fill:#22c55e
     style V220 fill:#3b82f6
     style V230 fill:#3b82f6
     style V250 fill:#8b5cf6
@@ -131,7 +131,7 @@ graph LR
 
 ---
 
-## 🔵 ФАЗА 2: v2.1.0 — «Lensing + Markov Integration»
+## 🟢 ФАЗА 2: v2.1.0 — «Lensing + Markov Integration» [ВЫПОЛНЕНО]
 
 > **Цель:** Интегрировать уже готовый код Gravitational Lensing (#16) и подтвердить полноту Markov Chain (#24).  
 > **Исполнитель:** Gemini 2.5 Flash High  
