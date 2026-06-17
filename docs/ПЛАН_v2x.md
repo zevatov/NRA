@@ -429,3 +429,101 @@ graph TD
 * **Проблема**: Замена `threading.Lock()` на `threading.RLock()` в Python API временно решила проблему повторного входа, но создает оверхед.
 * **Решение**: Перенести все блокировки синхронизации чтения на сторону Rust с использованием `parking_lot::ReentrantMutex` для повышения производительности и безопасности.
 
+---
+
+## 🔧 v2.5.1 — Bugfixes и Code Quality (Claude Opus)
+
+> **Статус:** ✅ Критические исправлены | 🔄 Улучшения для Gemini
+
+### Исправлено (Claude Opus, 2026-06-17)
+
+| # | Баг | Файл | Статус |
+|---|-----|------|--------|
+| 1 | NRACloudDataset — добавлен `_lock` (RLock) | `pytorch.py` | ✅ |
+| 2 | io_uring buffer race — копирование ДО возврата буфера | `io_uring_reader.rs` | ✅ |
+| 3 | async_reader — добавлена поддержка V6 varint manifest | `async_reader.rs` | ✅ |
+| 4 | `println!` → `if cfg!(debug_assertions)` в GPU hot path | `gpu_decompress.rs` | ✅ |
+| 5 | MetamorphicManager — TOCTOU fix + import fix | `metamorphic.py` | ✅ |
+| 6 | Двойной `__del__` в NRAMapDataset — объединён | `pytorch.py` | ✅ |
+| 7 | `__init__.py` version 2.3.0 → 2.5.0 | `__init__.py` | ✅ |
+| 8 | Ложные 35K-45K FPS → реальные данные | отчёт + план | ✅ |
+
+### Улучшения кода (для Gemini)
+
+| # | Задача | Файл | Оценка |
+|---|--------|------|--------|
+| 1 | Рефакторинг ~500 строк дублирования V3/V4/V5/V6 парсинга | `beta_reader.rs` | 2 часа |
+| 2 | O(N) → O(1) поиск блока по offset (HashMap) | `beta_reader.rs` | 30 мин |
+| 3 | CRC32 → BLAKE3 дедупликация в Pure Python | `pure_python_reader.py` | 20 мин |
+| 4 | `cache.clear()` → FIFO eviction (OrderedDict) | `pure_python_reader.py` | 20 мин |
+| 5 | Расширить список сжатых расширений для CDC bypass | `dedup.rs` | 5 мин |
+| 6 | Вычисляемый offset вместо хардкода 4160 | `shm_cache.rs` | 10 мин |
+| 7 | Pure-Python `shard_block_window` — реальная реализация | `pure_python_reader.py` | 40 мин |
+
+---
+
+## 📊 Объективный бенчмарк v2
+
+> **Цель:** Максимально честный, воспроизводимый бенчмарк на реальных данных  
+> **Исполнитель:** Gemini Flash  
+> **Ревьюер:** Claude Opus
+
+### Принципы
+
+1. **Никаких hardcoded чисел** — все выводы вычисляются из `results[]`
+2. **5 разнообразных датасетов** — от 50 MB до 1.5 GB
+3. **3 прогона** каждой конфигурации — среднее ± std
+4. **Раздельный замер** Data Loading FPS vs E2E Training FPS
+5. **Ablation study** — влияние каждой фичи по отдельности
+6. **Изоляция кэша** — между прогонами чистить OS page cache
+
+### Датасеты
+
+| # | Датасет | Тип | Размер | Цель |
+|---|---------|-----|--------|------|
+| 1 | **MNIST** | Мелкие PNG (28x28) | ~50 MB | Базовый, уже на HF |
+| 2 | **CIFAR-10** | Средние картинки (32x32) | ~170 MB | Средние данные |
+| 3 | **WikiText-103** | Текст (длинные документы) | ~500 MB | Текстовые данные |
+| 4 | **Common Voice (subset)** | Аудио (MP3 → WAV) | ~1 GB | **Не влезает в RAM-кэш** |
+| 5 | **ImageNet-1K (10K subset)** | JPEG (224x224) | ~1.5 GB | Стресс-тест сети |
+
+### Конфигурации
+
+| Конкурент | NRA Base | NRA+Markov | NRA+Threaded | NRA+Meta | NRA Full |
+|-----------|----------|------------|-------------|----------|----------|
+| HF Streaming | prefetch=0 | prefetch=16 | threaded=4 | meta=True | ALL ON |
+| WebDataset HTTP | meta=False | meta=False | meta=False | threaded=4 | ALL ON |
+
+### Ablation Study (влияние каждой фичи)
+
+| Фича | Вкл/Выкл | Цель |
+|------|----------|------|
+| Prefetch (Markov) | ±16 | Влияние упреждающего стриминга |
+| Metamorphic Codec | ±hot cache | Влияние SSD-кэширования |
+| Threaded Loader | ±4 threads | Влияние потоков vs процессов |
+| Block Window Shuffle | ±1024 | Влияние группировки сетевых запросов |
+| Lensing (Hilbert) | ±PCA sort | Влияние семантической сортировки |
+
+### Метрики
+
+| Метрика | Как замерять |
+|---------|-------------|
+| Data Loading FPS | `time.perf_counter()` только на `next(iterator)` |
+| E2E Training FPS | Полный цикл forward+backward+optimizer |
+| Init Time | От создания loader до первого батча |
+| Archive Size | `os.path.getsize()` |
+| Pack Speed | MB/s при упаковке из сырых данных |
+| Peak RAM | `resource.getrusage(RUSAGE_SELF).ru_maxrss` |
+
+### Формат отчёта
+
+Файл: `~/Desktop/NRA_Benchmark_v2_{date}_{version}.md`
+
+Содержимое:
+1. Параметры эксперимента (железо, версия, датасеты)
+2. Таблица размеров архивов (NRA vs TAR vs Parquet)
+3. Таблица скорости упаковки/распаковки
+4. Сравнительная таблица обучения (mean ± std)
+5. Ablation study (дельта FPS от каждой фичи)
+6. **Честные выводы** — где NRA лучше, где хуже, почему
+7. **Рекомендации** — какие фичи включать для каких данных

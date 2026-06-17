@@ -88,11 +88,15 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             .read_at(header.manifest_offset, header.manifest_size as usize)
             .await?;
 
-        // 4. Deserialize manifest (supports both legacy and flat V3/V4 manifests)
+        // 4. Deserialize manifest (supports legacy, flat V3/V4/V5, and varint V6 manifests)
         let is_flat = manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V3)
             || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V4)
             || manifest_buf.starts_with(crate::manifest::MANIFEST_MAGIC_V5);
-        let manifest = if is_flat {
+        let is_v6 = manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6);
+        let manifest = if is_v6 {
+            let varint_man = crate::varint_manifest::VarintManifest::deserialize(&manifest_buf)?;
+            varint_man.to_flat_manifest().to_beta_manifest()
+        } else if is_flat {
             let flat = crate::manifest::FlatManifest::deserialize(&manifest_buf)?;
             flat.to_beta_manifest()
         } else {

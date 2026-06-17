@@ -254,20 +254,25 @@ impl IoUringReader {
                     
                     let res = rx.recv().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
                     
-                    // Return index to pool
-                    {
-                        let mut pool = coordinator.buffer_pool.lock().unwrap();
-                        pool.push(buf_idx);
-                    }
-                    
-                    match res {
+                    // IMPORTANT: Copy data from the registered buffer BEFORE returning
+                    // it to the pool. Previously the buffer was returned first, which
+                    // allowed another thread to overwrite it before copy_from_slice.
+                    let result = match res {
                         Ok(bytes_read) => {
                             let mut output = vec![0u8; bytes_read];
                             output.copy_from_slice(&coordinator.buffers[buf_idx][..bytes_read]);
                             Ok(output)
                         }
                         Err(e) => Err(e),
+                    };
+                    
+                    // Return index to pool only after data has been copied
+                    {
+                        let mut pool = coordinator.buffer_pool.lock().unwrap();
+                        pool.push(buf_idx);
                     }
+                    
+                    result
                 } else {
                     let mut temp_buf = vec![0u8; length];
                     let buf_ptr = temp_buf.as_mut_ptr();

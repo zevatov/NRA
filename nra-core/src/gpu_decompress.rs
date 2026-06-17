@@ -55,7 +55,9 @@ pub fn decompress_batch_gpu(
 
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     {
-        println!("🚀 [GPU Decompress] Processing batch of {} blocks in GPU VRAM (device {})", batch_size, _device_id);
+        if cfg!(debug_assertions) {
+            eprintln!("🚀 [GPU Decompress] Processing batch of {} blocks in GPU VRAM (device {})", batch_size, _device_id);
+        }
         
         // 1. If decryption is needed, run the custom CUDA decrypt kernel in-place on the compressed data in VRAM
         // NOTE: In the current Python integration, compressed_ptrs come from

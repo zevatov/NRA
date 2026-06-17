@@ -654,6 +654,8 @@ class NRACloudDataset(Dataset):
         self._archive = None
         self._markov_predictor = None
         self._access_counts = {}
+        import threading
+        self._lock = threading.RLock()
 
         if lensing_order is not None:
             self.apply_lensing_order(lensing_order)
@@ -689,28 +691,29 @@ class NRACloudDataset(Dataset):
     def _update_latency_and_get_ratio(self, dt: float) -> float:
         if not getattr(self, "adaptive_relativistic_balance", True):
             return self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            
-        ema = self._ema_latency
-        if ema is None:
-            ema = dt
-        else:
-            ema = 0.9 * ema + 0.1 * dt
-        self._ema_latency = ema
 
-        # Relativistic Latency Compensation (Lorentz Dilation Factor)
-        target_latency = 0.02  # 20ms baseline target
-        if ema <= target_latency:
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max_ratio
-        else:
-            max_limit = 0.20
-            v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
-            gamma = 1.0 / math.sqrt(1.0 - v * v)
-            max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
-            active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
-            
-        self._active_ratio = max(0.3, active_ratio)
-        return active_ratio
+        with self._lock:
+            ema = self._ema_latency
+            if ema is None:
+                ema = dt
+            else:
+                ema = 0.9 * ema + 0.1 * dt
+            self._ema_latency = ema
+
+            # Relativistic Latency Compensation (Lorentz Dilation Factor)
+            target_latency = 0.02  # 20ms baseline target
+            if ema <= target_latency:
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max_ratio
+            else:
+                max_limit = 0.20
+                v = min(0.99, (ema - target_latency) / (max_limit - target_latency))
+                gamma = 1.0 / math.sqrt(1.0 - v * v)
+                max_ratio = self.holographic_ratio if self.holographic_ratio is not None else 1.0
+                active_ratio = max(0.3, min(max_ratio, max_ratio / gamma))
+
+            self._active_ratio = max(0.3, active_ratio)
+            return active_ratio
 
     def __getitem__(self, idx: int) -> Tuple[str, Any]:
         """
@@ -722,12 +725,11 @@ class NRACloudDataset(Dataset):
         archive = self._get_archive()
         file_id = self.file_ids[idx]
 
-        # Track access counts
-        self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
-
-        # Train and predict transitions using the Markov Chain Predictor
-        predictor = self._get_markov_predictor()
-        predictor.observe(file_id)
+        # Track access counts and observe transitions thread-safely
+        with self._lock:
+            self._access_counts[file_id] = self._access_counts.get(file_id, 0) + 1
+            predictor = self._get_markov_predictor()
+            predictor.observe(file_id)
 
         # 1. Trigger background prefetch for upcoming blocks
         if self.prefetch_lookahead > 0:
@@ -812,12 +814,15 @@ class NRACloudDataset(Dataset):
         state = self.__dict__.copy()
         state['_archive'] = None
         state['_markov_predictor'] = None
+        state['_lock'] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._archive = None
         self._markov_predictor = None
+        import threading
+        self._lock = threading.RLock()
 
 
 class NRAIterableDataset(IterableDataset):

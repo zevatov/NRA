@@ -1,6 +1,7 @@
 import os
 import logging
 import hashlib
+import threading
 import concurrent.futures
 from typing import Optional
 
@@ -36,7 +37,7 @@ class MetamorphicManager:
         # Task executor for background writes (maximum 2 worker threads to preserve CPU/IO for training)
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._active_writes = set()
-        self._lock = concurrent.futures.thread.threading.Lock()
+        self._lock = threading.Lock()
 
     def get_hot_block_path(self, block_offset: int) -> str:
         return os.path.join(self.block_dir, f"block_{block_offset}.bin")
@@ -75,11 +76,10 @@ class MetamorphicManager:
                 self._active_writes.discard(block_offset)
 
     def write_hot_block_async(self, block_offset: int, block_data: bytes):
-        # Check if already cached or being written
-        if self.is_block_hot(block_offset):
-            return
-
         with self._lock:
+            # Check if already cached or being written (under lock to avoid TOCTOU)
+            if self.is_block_hot(block_offset):
+                return
             if block_offset in self._active_writes:
                 return
             # Limit task queue to prevent memory blowup (maximum 16 concurrent writes in flight)
