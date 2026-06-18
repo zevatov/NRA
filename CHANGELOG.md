@@ -1,5 +1,30 @@
 # CHANGELOG / ЖУРНАЛ ИЗМЕНЕНИЙ
 
+## [v2.6.0] - 2026-06-18
+
+### Исправления ошибок (Bug Fixes)
+- **Устранение утечек префетча (Prefetch Task Leak Fix):**
+  - Исправлена утечка фоновых задач Tokio в `CloudArchive::set_prefetch_schedule`, которые не завершались и удерживали циклические ссылки на архивы. Внедрен `prefetch_handle: Mutex<Option<JoinHandle<()>>>` и деструктор `Drop` для принудительного прерывания фоновых задач.
+- **Поддержка read_block_decompressed в облачном архиве (Cloud Block Decompression Support):**
+  - Добавлен метод `read_block_decompressed` в `AsyncBetaReader` (в Rust core) и экспортирован в `CloudArchive` (в Python bindings). Это устранило AttributeError исключения и зависания воркеров PyTorch DataLoader в облачном режиме при включенной опции `auto_metamorphic=True`.
+- **Deduplication запросов предвыборки (In-Flight Prefetch Dedup):**
+  - Добавлен учет `in_flight: Mutex<HashSet<u64>>` при асинхронном префетче, предотвращающий дублирование дисковых и сетевых запросов.
+- **Отключение последовательного отката (No Shuffle Sequential Fallback):**
+  - Запрещен последовательный prefetch fallback при включенном shuffle, что исключает избыточный трафик.
+- **Исправление знака дельты в бенчмарке:**
+  - Исправлена ошибка отображения знака и текста дельты производительности в отчетах.
+
+### Новые возможности (Features)
+- **Гетерогенный mixed датасет (Mixed Real-world Dataset):**
+  - Создан тестовый гетерогенный датасет `mixed` (500 реальных сэмплов JPEG + текст WAV без синтетики), упакованный с адаптивным размером блока и интегрированный в бенчмарк.
+- **Интеграция с Hugging Face Streaming:**
+  - Добавлены трансформации ресайза изображений и паддинга аудио в бенчмарке для стабильной работы HF Streaming.
+
+### Документация (Documentation)
+- **ai_rules.md:** Добавлены **Правила 69** (In-Flight Prefetch Dedup), **70** (No Sequential Prefetch Fallback under Shuffle) и **71** (Source-Cell Verification Rule).
+- **README.md**: Первичный проход демаркетинга (удалены недостоверные утверждения о 1265x/1500x/Zero-Download).
+- **Cargo.toml** и `nra_datasets/__init__.py`: Версия повышена до `2.6.0`.
+
 ## [v2.5.0] - 2026-06-17
 
 ### Новые возможности (Features)

@@ -448,7 +448,7 @@ fn stream_beta(url: &str, file_id: &str, output: Option<PathBuf>) -> Result<()> 
         let start_time = Instant::now();
         let streamer = HttpRandomAccess::new(url);
         
-        let reader = AsyncBetaReader::open(streamer).await
+        let reader = AsyncBetaReader::open(streamer, None).await
             .context("Failed to open remote archive. Ensure the URL supports HTTP Range requests.")?;
         
         let manifest_time = start_time.elapsed();

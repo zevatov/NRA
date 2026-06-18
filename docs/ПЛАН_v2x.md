@@ -11,31 +11,34 @@
 
 ```mermaid
 graph LR
-    V2["v2.0.0<br/>(текущая, dev-2.0.0)"] --> V201["v2.0.1<br/>ФАЗА 1"]
+    V2["v2.0.0<br/>(база)"] --> V201["v2.0.1<br/>ФАЗА 1"]
     V201 --> V210["v2.1.0<br/>ФАЗА 2"]
     V210 --> V220["v2.2.0<br/>ФАЗА 3"]
     V220 --> V230["v2.3.0<br/>ФАЗА 4"]
     V230 --> V250["v2.5.0<br/>ФАЗА 5"]
-    V250 --> V300["v3.0.0<br/>ДАЛЬНИЙ"]
+    V250 --> V260["v2.6.0<br/>ФАЗА 0<br/>ДОВЕРИЕ"]
+    V260 --> V300["v3.0.0<br/>АРХИТЕКТУРА"]
     
     style V2 fill:#f59e0b
     style V201 fill:#22c55e
     style V210 fill:#22c55e
     style V220 fill:#22c55e
-    style V230 fill:#3b82f6
-    style V250 fill:#8b5cf6
-    style V300 fill:#ef4444
+    style V230 fill:#22c55e
+    style V250 fill:#22c55e
+    style V260 fill:#ef4444
+    style V300 fill:#6366f1
 ```
 
 | Git tag | Cargo version | Ветка | Описание |
 |---------|--------------|-------|----------|
 | `v2.0.0` | 2.0.0 | `dev-2.0.0` | Текущая (eBPF + GPU) |
 | `v2.0.1` | 2.0.1 | `dev-2.0.0` | Стабилизация: багфиксы + тесты [ВЫПОЛНЕНО] |
-| `v2.1.0` | 2.1.0 | `dev-2.0.0` | Lensing + Markov интеграция [ВЫПОЛНЕНО] |
+| `v2.1.0` | 2.1.0 | `dev-2.0.0` | Hilbert Sort + Markov интеграция [ВЫПОЛНЕНО] |
 | `v2.2.0` | 2.2.0 | `dev-2.0.0` | io_uring SQPOLL [ВЫПОЛНЕНО] |
-| `v2.3.0` | 2.3.0 | `dev-2.0.0` | Metamorphic Codec (hybrid lazy) [ВЫПОЛНЕНО] |
+| `v2.3.0` | 2.3.0 | `dev-2.0.0` | Hot Cache (hybrid lazy) [ВЫПОЛНЕНО] |
 | `v2.5.0` | 2.5.0 | `dev-2.0.0` | Thread Workers (experimental) [ВЫПОЛНЕНО] |
-| `v3.0.0` | 3.0.0 | `dev-3.0.0` | nra:// + MCP + GUI + RAG |
+| `v2.6.0` | 2.6.0 | `dev-2.0.0` | **Доверие: prefetch dedup, benchmark overhaul, de-marketing** [В РАБОТЕ] |
+| `v3.0.0` | 3.0.0 | `dev-3.0.0` | Двухуровневый layout + semantic dedup |
 
 ---
 
@@ -549,68 +552,167 @@ graph TD
 
 ## 🔮 Пошаговый вектор развития: Снятие ограничений и архитектурный план
 
-На основе критики GLM 5.2 развитие проекта делится на четыре последовательные фазы с жестким разделением инженерного триажа и научно-исследовательских задач.
+## 🔴 ФАЗА 0: v2.6.0 — «Доверие» [В РАБОТЕ]
 
-```mermaid
-gantt
-    title Вектор развития NRA (2026)
-    dateFormat  YYYY-MM-DD
-    section Инженерия
-    v2.5.2 (Триаж и исправление кэша) :active, 2026-06-18, 21d
-    v2.6 (Иерархический индекс и Fork) : 2026-07-09, 30d
-    section Разработка
-    v3.0.0 (Нативная тензорная компрессия) : 2026-08-08, 90d
-    section Исследования (Research)
-    Research Track (DCT Lossy & Semantic Dedup) : 2026-08-08, 180d
+> **Статус:** 🟡 Неделя 1 завершена, Неделя 2 впереди  
+> **Основа:** 5 раундов критики GLM 5.2 + code review + анализ кода  
+> **Принцип:** Никаких фич до доказуемого доверия к числам  
+> **North Star:** Cloud Random Access для гетерогенных медиа-датасетов (jpg + wav + json + parquet)
+
+### Почему Фаза 0
+
+> [!IMPORTANT]
+> GLM 5.2 выявил системную проблему: проект обещает больше, чем может измерить.
+> Все предыдущие фазы добавляли фичи. Фаза 0 — первая, которая фиксит доверие.
+> **Никакие фичи не едут до v2.6.0.**
+
+### 0.1 Корневой диагноз — 5 проблем
+
+| # | Проблема | Файл | Симптом | Корень |
+|---|----------|------|---------|--------|
+| 1 | Prefetch без dedup | `async_reader.rs:452-461` | 2.8x трафик на Imagenette cold | `tokio::spawn` без проверки cache/in-flight |
+| 2 | Sequential fallback | `pytorch.py:442-448, 747-752` | Cache thrashing при shuffle | `ids[(idx+i) % total]` гарантированно промахивается |
+| 3 | Hardcoded 4MB в stream/delta | `stream_writer.rs:24`, `delta.rs:26` | Adaptive block size не распространён | `const SOLID_BLOCK_SIZE = 4 * 1024 * 1024` |
+| 4 | Безусловное «прирост» в бенчмарке | `benchmark_v2.py:376-383` | Пишет «прирост» при регрессии | Нет проверки знака дельты |
+| 5 | Методология бенчмарка | `benchmark_v2.py` | 1 прогон, без warm-up, нет IQR | Ненадёжная статистика |
+
+### 0.2 Реализованные фиксы (Неделя 1) ✅
+
+#### Fix 1: in_flight dedup в prefetch_blocks ✅
+- **Файл:** [async_reader.rs](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-core/src/async_reader.rs)
+- **Что:** Добавлен `in_flight: Mutex<HashSet<u64>>` в `AsyncBetaReader`
+- **Паттерн:** Скопирован с рабочего local-пути [beta_reader.rs:1607-1621](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-core/src/beta_reader.rs#L1607-L1621)
+- **Ключевое решение:** `try_lock()` с fallback=skip (не `blocking_lock` — Tokio-антипаттерн в non-async контексте)
+- **Тест:** `cargo test -p nra-core` — 102 passed, 0 failed
+- **Acceptance:** Нет дублированных HTTP Range запросов на один offset
+
+#### Fix 2: убран sequential fallback ✅
+- **Файл:** [pytorch.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-python/nra_datasets/pytorch.py)
+- **Что:** При пустом Markov (epoch 1) prefetch не вызывается
+- **Затронуты:** `NRAMapDataset.__getitem__` (L442-448), `NRACloudDataset.__getitem__` (L747-752)
+- **Обоснование:** При shuffle `ids[(idx+i) % total]` гарантированно промахивается, загрязняя кэш
+
+#### Fix 3: знак дельты в benchmark ✅
+- **Файл:** `benchmark_v2.py`
+- **Что:** `if delta_pct >= 0: "прирост" else: "РЕГРЕССИЯ"` + аналогично для ratio
+
+#### Fix 4: adaptive block_size в StreamBetaWriter ✅
+- **Файл:** [stream_writer.rs](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-core/src/stream_writer.rs)
+- **Что:** `SOLID_BLOCK_SIZE` → `DEFAULT_SOLID_BLOCK_SIZE` + конструктор `new_with_block_size()`
+- **Backward compatible:** `new()` делегирует с дефолтным 4MB
+
+#### Fix 5: adaptive block_size в delta writer ✅
+- **Файл:** [delta.rs](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-core/src/delta.rs)
+- **Что:** `delta_pack_with_block_size()` + backward compatible `delta_pack()`
+
+#### Fix 6: benchmark harness — 7 runs, warm-up, IQR ✅
+- **Файл:** `benchmark_v2.py`
+- **Что:**
+  - `NUM_RUNS = 7` (было 3)
+  - Warm-up прогон (excluded from stats)
+  - IQR outlier filtering
+  - Per-run values в отчёте (traceability)
+  - `get_stats_runs()` + `iqr_filter()` во всех секциях
+  - Version bumped to v2.6.0
+
+#### README de-marketing pass #1 ✅
+- **Файл:** [README.md](file:///Users/stanislav/Desktop/проекты/NRA/nra/README.md)
+- **Убрано:** Zero-Download, 1265x, 1500x, 118 450+ FPS, radar chart, "Legacy Formats Are Dead", Photon Pipeline
+- **Переименовано:** Gravitational Lensing → Hilbert Sort, Metamorphic Codec → Hot Cache, Holographic → SHM Cache
+- **Acceptance:** `grep -ci "zero-download|1265x|gravitational|metamorphic|holographic|photon" README.md` → **0**
+
+### 0.3 Задачи Недели 2 (ожидают выполнения)
+
+#### Гетерогенный датасет
+- Создать mixed-архив: ~500 сэмплов с image (JPEG) + caption (text) + audio (WAV)
+- Добавить как 6-й датасет в benchmark
+- **Зачем:** North Star — «jpg+wav+json+parquet mixed». Ни один текущий датасет не тестирует это.
+
+#### Полный прогон бенчмарка v2
+- 7 runs × 6 датасетов × 7 конфигураций
+- Per-run values, cold/hot таблицы, IQR
+
+#### HF 0.0 FPS — отдельное расследование
+- Шаг 1: запустить HF Streaming на Speech + Imagenette отдельно
+- Шаг 2: если падает — найти причину
+- Шаг 3: либо починить, либо явно исключить с объяснением
+- **Acceptance:** «HF работает на X из Y» ИЛИ «HF исключён, причина: [конкретная]»
+
+#### README рерайт #2
+- Вставить честные числа из нового бенчмарка
+- **Зависимость:** Завершение прогона бенчмарка
+
+#### Документация
+- `ai_rules.md`: правила prefetch dedup, запрет sequential fallback, ячейка-источник для чисел
+- `CHANGELOG.md` v2.6.0
+- Version bump: `Cargo.toml`, `__init__.py`
+- `git tag -a v2.6.0`
+
+### 0.4 Критерии успеха v2.6.0
+
+| Метрика | Было | Цель |
+|---------|------|------|
+| Cold traffic / archive size (Imagenette) | 2.8x | ≤ 1.3x |
+| Markov hot FPS vs Base hot FPS | -64.4% | **≥ +10%** |
+| Benchmark runs | 1 | 7 с IQR |
+| README «Zero-Download» mentions | ~5 | 0 |
+| Космические названия в README | 4 | 0 |
+| HF Streaming | 0.0 FPS (crash) | Работает ИЛИ явно excluded |
+| Гетерогенный датасет | отсутствует | 1 mixed |
+| Per-run values в отчёте | нет | да |
+
+### 0.5 Разбор критики GLM — вердикт
+
+#### ✅ GLM прав (принято)
+| Пункт | Действие |
+|-------|----------|
+| Fix 1+4 конфликт (blocking_lock) | Объединено в один фикс с try_lock |
+| Phase 0 перед фичами | v2.6 = только фиксы |
+| Одна ниша (cloud random access) | Принято как North Star |
+| Убить космические названия | Переименовано |
+| README de-marketing | Выполнено |
+
+#### ❌ GLM ошибается
+| Пункт | Факт |
+|-------|------|
+| «`get_all_samples().data` — галлюцинация» | API верифицирован запуском: datasets 4.8.5 + torchcodec |
+| «Adaptive block size не работает» | Реализован в beta_writer.rs:214, бенчмарк-архивы через BetaWriter → adaptive активен |
+
+#### ⚠️ Частично прав
+| Пункт | Корректировка |
+|-------|---------------|
+| Semantic dedup — единственная ставка | Согласен, но не в v2.6 (Фаза 2) |
+| Убить GUI/FUSE/MCP | Заморожено, не удалено |
+
+---
+
+### 🧊 Замороженные модули (не удалены)
+
+| Модуль | Статус | Причина |
+|--------|--------|--------|
+| NRA Manager Pro (GUI) | 🧊 | Преждевременная экосистема |
+| FUSE mount | 🧊 | Не нужен для core ниши |
+| NRA Registry / `nra://` | 🧊 | Нет пользователей |
+| MCP / RAG | 🧊 | Buzzword-driven development |
+| Tensor codec (v3.0) | 🧊 | Нет доверия к числам → нет смысла |
+
+---
+
+## 🔵 v3.0.0 — Архитектурный фикс (после v2.6.0)
+
+> **Статус:** 🔮 Запланировано  
+> **Зависимость:** v2.6.0 (числам можно верить)
+
+### Двухуровневый layout
 ```
+Block Group (16–64 MB)     ← сжатие, linear streaming
+  └─ Chunk (64–512 KB)     ← адресуемый random-access юнит
+```
+Лечит trade-off: большой блок = плохой random / малый блок = плохая компрессия.
 
-### 🔴 Фаза 1: v2.5.2 — Инженерный Триаж (Срок: 2-3 недели, Приоритет: Блокирующий)
-*Цель: Исправить критические дефекты рантайма, приводящие к сетевому оверхеду и зависаниям в облаке.*
+### Semantic Dedup (одна ставка)
+Byte-level CDC dedup уже есть. Следующий шаг — perceptual hash для true-duplicates. Opt-in, безопасно, измеримо.
 
-1. **Динамический размер RAM-кэша блоков**:
-   - Убрать константный хардкод `MAX_CACHED_BLOCKS = 64` в Rust слое.
-   - Сделать лимит кэша настраиваемым параметром конструктора `BetaArchive` / `CloudArchive` (передаваемым из Python в зависимости от свободной RAM системы, например, `max_cache_blocks = available_ram * 0.20 / 4MB`).
-2. **Адаптивный размер блоков (Adaptive Block Size)**:
-   - Реализовать в упаковщике автоматический расчет размера блока на основе медианного размера файла в датасете ($S_{median}$) и размера батча ($B$):
-     $$\text{Block Size} = \max(256\text{ KB}, \min(8\text{ MB}, S_{median} \times B))$$
-   - Это снизит избыточный трафик при случайном доступе с 4 MB до ~1 MB на картинку.
-3. **Стандартизация Block-Window Shuffle**:
-   - Сделать `shuffle_mode="block_window"` (с размером скользящего окна 8-16 блоков) по умолчанию для всех облачных запусков, предотвращая Cache Thrashing.
-4. **Рерайт README под инженерную реальность**:
-   - Полностью переписать README: убрать рекламный радар, терминологию "Zero-Download" и завышенные FPS.
-   - Показать честные графики инициализации (30-50с) и трафика при разных типах перемешивания (global vs block-window).
-5. **Исправление методологии бенчмарка**:
-   - Разделить замеры FPS в отчете на **Cold Epoch 1** (сетевой стриминг + прогрев) и **Hot Epoch 2** (RAM-кэш). Это устранит дисперсию $\pm 60\%$ на аудиофайлах и вернет ее к стабильным $\pm 2-4\%$.
-
----
-
-### 🟡 Фаза 2: v2.6 — Оптимизация Индексов и Fork (Срок: 1 месяц, Приоритет: Высокий)
-*Цель: Оптимизация времени старта и стабильности распределенного обучения.*
-
-1. **Локальное кэширование манифестов**:
-   - Сохранять скачанные по HTTP Range манифесты на диске в `~/.nra/manifest_cache/{archive_uuid}.json`. При повторном открытии архива подгружать индекс мгновенно, сокращая `Init Time` с 100s до `< 0.1s`.
-2. **Иерархический манифест (Merkle-Forest)**:
-   - Для терабайтных архивов разделить манифест на дерево индексов. При инициализации скачивать только корень (1 KB), а дочерние ветви подгружать лениво по требованию.
-3. **Автоматическая изоляция сокетов Tokio при Fork**:
-   - Встроить в PyO3-биндинги Rust-ядра проверку изменения PID процесса (`getpid()`). Если PID изменился (форк воркеров DataLoader), Rust-слой должен автоматически пересоздать Tokio Runtime и инвалидировать старые сокеты ureq/reqwest во избежание дедлоков.
-
----
-
-### 🔵 Фаза 3: v3.0.0 — Нативная тензорная компрессия (Срок: 2-3 месяца, Приоритет: Средний)
-*Цель: Мажорное обновление формата для оптимизации хранения весов и тензоров.*
-
-1. **Tensor-Aware Lossless компрессия**:
-   - Кастомное сжатие float16/bfloat16 данных (разностное дельта-кодирование + bit-packing мантисс + N:M structured sparsity). Это даст сжатие численных данных в 1.8x–2.2x сильнее, чем классический Zstd-вслепую.
-
----
-
-### 🔬 Исследовательский трек (Research Track, Срок: 6+ месяцев, Приоритет: Спекулятивный)
-*Цель: Научные исследования влияния сжатия на точность сходимости моделей. Реализация только в виде опций по согласию (opt-in).*
-
-1. **DCT Lossy компрессия для картинок**:
-   - *Риск*: Удаление высокочастотных компонент DCT разрушает texture bias сверточных сетей, ухудшая accuracy на 2-4%.
-   - *Задача*: Доказать на серии академических бенчмарков (ImageNet, CIFAR-100) безопасность DCT-сжатия и определить границы фильтрации частот.
-2. **Семантическая дедупликация (Near-Duplicates)**:
-   - *Риск*: Удаление аугментированных копий (повернутых/кропнутых изображений) ломает распределение обучающей выборки и воспроизводимость.
-   - *Задача*: Исследовать влияние векторной дедупликации near-duplicates на градиенты обучения и сходимость SGD.
+### Paper
+«Random-access cloud archives for multimodal ML: layout, prefetch, dedup» — академическая легитимность.
 

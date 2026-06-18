@@ -439,26 +439,24 @@ class NRAMapDataset(Dataset):
         # Speculative prefetching schedule
         if self.prefetch_lookahead > 0:
             predicted_ids = predictor.predict(file_id, self.prefetch_lookahead)
-            if not predicted_ids:
-                # Fallback to sequential prediction
-                total_files = len(self.file_ids)
-                predicted_ids = [
-                    self.file_ids[(idx + i) % total_files]
-                    for i in range(1, 1 + self.prefetch_lookahead)
-                ]
-            if self.use_gpu_decompress:
-                try:
-                    offsets = archive.next_block_offsets(predicted_ids, 4)
-                    uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
-                    if uncached_offsets:
-                        self._decompress_blocks_gpu_batch(archive, uncached_offsets)
-                except Exception as e:
-                    logger.warning(f"Failed to run GPU prefetch batch: {e}")
-            else:
-                try:
-                    archive.set_prefetch_schedule(predicted_ids)
-                except Exception as e:
-                    logger.warning(f"Failed to set prefetch schedule: {e}")
+            # Skip prefetch if Markov has no predictions (e.g. epoch 1).
+            # Sequential fallback was removed: at shuffle it guarantees cache
+            # thrashing because ids[(idx+i) % total] do not correlate with
+            # the actual access order.
+            if predicted_ids:
+                if self.use_gpu_decompress:
+                    try:
+                        offsets = archive.next_block_offsets(predicted_ids, 4)
+                        uncached_offsets = [off for off in offsets if off not in self._gpu_cached_blocks]
+                        if uncached_offsets:
+                            self._decompress_blocks_gpu_batch(archive, uncached_offsets)
+                    except Exception as e:
+                        logger.warning(f"Failed to run GPU prefetch batch: {e}")
+                else:
+                    try:
+                        archive.set_prefetch_schedule(predicted_ids)
+                    except Exception as e:
+                        logger.warning(f"Failed to set prefetch schedule: {e}")
 
         # Metamorphic Codec handling (Intercept & Cache)
         if self.auto_metamorphic and self._metamorphic_manager is not None:
@@ -744,16 +742,15 @@ class NRACloudDataset(Dataset):
         # 1. Trigger background prefetch for upcoming blocks
         if self.prefetch_lookahead > 0:
             predicted_ids = predictor.predict(file_id, self.prefetch_lookahead)
-            if not predicted_ids:
-                total_files = len(self.file_ids)
-                predicted_ids = [
-                    self.file_ids[(idx + i) % total_files]
-                    for i in range(1, 1 + self.prefetch_lookahead)
-                ]
-            # Convert upcoming ids to block offsets and trigger async prefetch
-            offsets = archive.next_block_offsets(predicted_ids, max_blocks=4)
-            if offsets:
-                archive.prefetch_blocks(offsets)
+            # Skip prefetch if Markov has no predictions (e.g. epoch 1).
+            # Sequential fallback was removed: at shuffle it guarantees cache
+            # thrashing because ids[(idx+i) % total] do not correlate with
+            # the actual access order.
+            if predicted_ids:
+                # Convert upcoming ids to block offsets and trigger async prefetch
+                offsets = archive.next_block_offsets(predicted_ids, max_blocks=4)
+                if offsets:
+                    archive.prefetch_blocks(offsets)
 
         # 2. Fetch target file (may hit cache or perform HTTP Range request)
         ratio = self._active_ratio

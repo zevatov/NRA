@@ -20,8 +20,8 @@ use crate::format::{HEADER_SIZE, NraHeader};
 use crate::manifest::{BetaChunkRecord, BetaFileRecord, BetaManifest};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
-/// Target size for solid blocks before compression.
-const SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
+/// Default target size for solid blocks before compression.
+const DEFAULT_SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
 
 /// A streaming NRA BETA writer that flushes blocks to disk incrementally.
 pub struct StreamBetaWriter<W: Write + Seek> {
@@ -30,6 +30,7 @@ pub struct StreamBetaWriter<W: Write + Seek> {
     recipes: Vec<FileRecipe>,
     codec: Codec,
     encryption_key: Option<[u8; 32]>,
+    block_size: usize,
 
     // Current solid block accumulator
     current_block_raw: Vec<u8>,
@@ -55,6 +56,11 @@ struct WrittenBlock {
 
 impl<W: Write + Seek> StreamBetaWriter<W> {
     pub fn new(inner: W) -> io::Result<Self> {
+        Self::new_with_block_size(inner, DEFAULT_SOLID_BLOCK_SIZE)
+    }
+
+    /// Create a streaming writer with a custom solid block size.
+    pub fn new_with_block_size(inner: W, block_size: usize) -> io::Result<Self> {
         let mut writer = BufWriter::new(inner);
 
         // Write a placeholder header (will be overwritten at finalize)
@@ -67,6 +73,7 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
             recipes: Vec::new(),
             codec: Codec::Zstd,
             encryption_key: None,
+            block_size,
             current_block_raw: Vec::new(),
             current_block_chunks: Vec::new(),
             written_blocks: Vec::new(),
@@ -104,7 +111,7 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
                 });
 
                 // Flush block if it's big enough
-                if self.current_block_raw.len() >= SOLID_BLOCK_SIZE {
+                if self.current_block_raw.len() >= self.block_size {
                     self.flush_current_block()?;
                 }
             }

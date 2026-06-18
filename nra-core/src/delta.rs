@@ -22,8 +22,8 @@ use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// Target size for solid blocks.
-const SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+/// Default target size for solid blocks.
+const DEFAULT_SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Append new files to an existing NRA BETA archive.
 ///
@@ -36,6 +36,23 @@ const SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 pub fn delta_pack(
     archive_path: &Path,
     new_files: &[(&str, &[u8])],
+) -> io::Result<usize> {
+    delta_pack_with_block_size(archive_path, new_files, DEFAULT_SOLID_BLOCK_SIZE)
+}
+
+/// Append new files to an existing NRA BETA archive with a custom solid block size.
+///
+/// # Arguments
+/// * `archive_path` - Path to the existing .nra file (modified in-place).
+/// * `new_files` - Slice of (file_id, file_data) pairs to add.
+/// * `block_size` - Target size for solid blocks before compression.
+///
+/// # Returns
+/// Number of new unique chunks added (0 if everything was deduplicated).
+pub fn delta_pack_with_block_size(
+    archive_path: &Path,
+    new_files: &[(&str, &[u8])],
+    block_size: usize,
 ) -> io::Result<usize> {
     // Phase 1: Read existing manifest
     let reader = BetaReader::open(archive_path)?;
@@ -94,7 +111,7 @@ pub fn delta_pack(
         raw_buffer.extend_from_slice(chunk_data);
         entries.push((*hash, inner_offset, chunk_data.len() as u64));
 
-        if raw_buffer.len() >= SOLID_BLOCK_SIZE {
+        if raw_buffer.len() >= block_size {
             let compressed = codec::compress(&raw_buffer, codec::Codec::Zstd, 3, None)?;
             let crc32 = calc_crc32(&compressed);
             new_blocks.push(CompressedBlock {

@@ -56,6 +56,9 @@ pub struct AsyncBetaReader<R: AsyncRandomAccess> {
     dictionary: Option<Vec<u8>>,
     /// Lock-free performance counters for cache hits, misses, bytes streamed, etc.
     metrics: Metrics,
+    /// Tracks block offsets currently being fetched by prefetch_blocks spawned tasks.
+    /// Prevents duplicate HTTP Range requests for the same block.
+    in_flight: Mutex<HashSet<u64>>,
 }
 
 /// LRU-bounded block cache for async reader.
@@ -145,6 +148,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             max_cached_blocks: cache_limit,
             dictionary,
             metrics: Metrics::new(),
+            in_flight: Mutex::new(HashSet::new()),
         })
     }
 
@@ -432,7 +436,24 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         // Clone the specific chunk bytes out of the cached block
         Ok(block_data[inner_offset..end].to_vec())
     }
+
+    /// Read the entire decompressed block at the given offset.
+    /// Used by Python bindings for Hot Cache / Metamorphic mode.
+    pub async fn read_block_decompressed(&self, block_offset: u64) -> io::Result<Vec<u8>> {
+        self.ensure_block_loaded(block_offset).await?;
+        let cache = self.block_cache.lock().await;
+        if let Some(cell) = cache.entries.get(&block_offset) {
+            if let Some(data) = cell.get() {
+                return Ok(data.clone());
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Block at offset {} was loaded but could not be retrieved", block_offset),
+        ))
+    }
 }
+
 
 /// Prefetch API — available when the reader is wrapped in Arc.
 ///
@@ -451,12 +472,40 @@ impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
     /// Requires `self` to be behind `Arc` so background tasks can hold a reference.
     pub fn prefetch_blocks(self: &Arc<Self>, block_offsets: &[u64]) {
         for &offset in block_offsets {
+            // Best-effort dedup: skip blocks already cached or in-flight.
+            // Uses try_lock() because this method is called from sync Python context
+            // (blocking_lock / .await would be a Tokio anti-pattern here).
+            // If the lock is contended we simply skip this offset — it will be
+            // fetched on-demand later if needed.
+
+            // 1. Check block_cache — skip if already decompressed
+            if let Ok(cache) = self.block_cache.try_lock() {
+                if let Some(cell) = cache.entries.get(&offset) {
+                    if cell.initialized() {
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Check in_flight — skip if already being fetched
+            if let Ok(mut flight) = self.in_flight.try_lock() {
+                if !flight.insert(offset) {
+                    // offset was already in the set → another task is fetching it
+                    continue;
+                }
+            } else {
+                // Lock contended — skip this offset (best-effort)
+                continue;
+            }
+
             let reader = Arc::clone(self);
             tokio::spawn(async move {
                 // Errors are intentionally swallowed — prefetch is best-effort.
                 // If the block fails to load here, it will be retried on-demand
                 // in read_chunk() when the data is actually needed.
                 let _ = reader.ensure_block_loaded(offset).await;
+                // Remove from in_flight set (async context — .lock().await is fine)
+                reader.in_flight.lock().await.remove(&offset);
             });
         }
     }

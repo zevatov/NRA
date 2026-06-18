@@ -1,11 +1,11 @@
 <div align="center">
   <h1>🧬 NRA — Neural Ready Archive</h1>
-  <h3>The streamable, deduplicated, and encrypted data format for the AI era.</h3>
+  <h3>Streamable, deduplicated, encrypted archive format with HTTP Range random access.</h3>
 
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.2-brightgreen)](https://pypi.org/project/nra/2.5.2/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-2.6.0-brightgreen)](https://pypi.org/project/nra/2.6.0/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -24,7 +24,7 @@ image = archive.read_file("images/pizza/1001116.jpg")  # ⚡ Streamed in 150ms
 ```
 
 <div align="center">
-  <b>Forget ZIP and Tar. Stream, deduplicate, and train directly from the cloud.</b>
+  <b>Stream, deduplicate, and train directly from cloud-hosted archives via HTTP Range.</b>
 </div>
 
 <br/>
@@ -35,43 +35,70 @@ image = archive.read_file("images/pizza/1001116.jpg")  # ⚡ Streamed in 150ms
 | Random file access | ❌ O(n) | ⚠️ Slow | ⚠️ Row-based | ✅ O(1) |
 | Deduplication | ❌ | ❌ | ❌ | ✅ 4-8x savings |
 | Encryption (AES-256) | ❌ | ⚠️ Weak | ❌ | ✅ Per-block |
-| Time to first batch (5 GB) | ~7 min | ~7 min | ~2 min | **10-40 sec (Manifest build)** |
+| Time to first batch (5 GB) | ~7 min (full download) | ~7 min (full download) | ~2 min | **10-40 sec** (manifest fetch) |
 
 NRA is a **Rust-native binary format** that replaces `tar.gz` and `zip` for the AI era. It combines Content-Defined Chunking (CDC) deduplication, Zstd solid-block compression, B+ Tree indexing, and HTTP Range streaming — so your GPU never waits for data.
 
 ---
 
-## ⚡ Why Legacy Formats Are Dead (Our Benchmarks)
+## ⚡ Packing Benchmark (CIFAR-10, 60K files, macOS)
 
-We ran a stress test on 60,000 small files (CIFAR-10) on Mac OS:
-
-| Format | Packing Time | "Cold Start" Speed (Streaming) |
+| Format | Packing Time | Cloud Access |
 | :--- | :---: | :---: |
-| 🛑 **Tar.gz** | 38.0 seconds | ~30 minutes (Requires full download) |
-| 🛑 **ZIP** | 13.4 seconds | Impossible (Requires full download) |
-| 🏆 **NRA** | **3.3 seconds** (11.5x faster) | **10-40 seconds** (Manifest fetch & index build) |
+| **Tar.gz** | 38.0 sec | Requires full download |
+| **ZIP** | 13.4 sec | Requires full download |
+| **NRA** | 3.3 sec | HTTP Range streaming (manifest + on-demand blocks) |
 
-NRA extracts 100% of your CPU's multi-core power (thanks to Rust Rayon) and glues files into 4MB Solid blocks, guaranteeing instant O(1) random access.
-
-<div align="center">
-  <img src="docs/assets/archiver_benchmark_en.png" alt="Archiver Benchmark" width="800"/>
-</div>
+NRA uses Rust Rayon for parallel packing and groups files into adaptive-size Solid blocks with O(1) random access via B+ Tree index.
 
 ---
 
-## 🏆 Competitive Radar: NRA vs Everyone
+## 📊 Technical Comparison
 
-NRA v2.5.0 is the **only** format that scores maximum across **all** technical parameters — Cloud Streaming, Random Access, PyTorch Integration, Encryption, Deduplication, and Fault Tolerance.
+| Feature | tar.gz | ZIP | WebDataset | HF Streaming | **NRA** |
+|---------|:---:|:---:|:---:|:---:|:---:|
+| HTTP Range streaming | ❌ | ❌ | ✅ (sequential) | ✅ (row-based) | ✅ (random access) |
+| O(1) file lookup | ❌ | ⚠️ | ❌ | ⚠️ | ✅ |
+| Byte-level dedup (CDC) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| AES-256-GCM encryption | ❌ | ⚠️ | ❌ | ❌ | ✅ |
+| Heterogeneous files | ✅ | ✅ | ✅ | ⚠️ Parquet | ✅ |
 
-<div align="center">
-  <img src="docs/assets/radar_en.png" alt="Competitive Radar" width="700"/>
-</div>
-
-> **Read more:** [Full Technical Whitepaper](docs/nra_whitepaper.md) with 8 benchmark charts.
+> **Read more:** [Technical Whitepaper](docs/nra_whitepaper.md)
 
 ---
 
-## 🚀 Try It Now: Zero-Download Training
+## 📊 Cloud Streaming Benchmarks (v2.6.0)
+
+We evaluate the performance of NRA on a remote cloud archive hosted on Hugging Face using a macOS client. All data points below are verified in the official benchmark report: [NRA_Benchmark_v2_2026_06_18_v2.6.0.md](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md).
+
+### 1. Archive Size Comparison
+Built-in Content-Defined Chunking (CDC) deduplication and Zstd compression significantly reduce dataset footprint.
+* MNIST: **17.32 MB** vs TAR **117.20 MB** (0.148x)
+* CIFAR-10: **113.18 MB** vs TAR **194.41 MB** (0.582x)
+* Speech Commands: **44.49 MB** vs TAR **148.38 MB** (0.300x)
+* Imagenette: **505.78 MB** vs TAR **514.50 MB** (0.983x)
+* Heterogeneous Mixed: **43.47 MB** vs TAR **135.36 MB** (0.321x)
+*(Source: [Size Comparison](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L9-L16))*
+
+### 2. Pure I/O Performance (Imagenette, Epoch 1 vs Epoch 2)
+Comparison of training batch-loading throughput (FPS) between cold (network stream) and hot (RAM cache) states.
+* **WebDataset HTTP**: Cold: **52.9 ± 22.8 FPS** | Hot: **51.0 ± 44.7 FPS**
+* **NRA Base (no prefetch)**: Cold: **41.5 ± 6.7 FPS** | Hot: **16605.5 ± 2400.9 FPS** (325.6x hot acceleration)
+* **NRA + Markov (prefetch=16)**: Cold: **48.7 ± 9.0 FPS** (speculative prefetching yields **+17.3%** cold speedup) | Hot: **21474.3 ± 1249.7 FPS**
+* **NRA Full Stack**: Cold: **51.0 ± 23.2 FPS** | Hot: **16406.4 ± 703.9 FPS**
+*(Source: [I/O Performance Table](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L20-L28))*
+
+### 3. Network Traffic Consumption (Imagenette)
+Total network transfer during a single training epoch.
+* **WebDataset HTTP**: Cold: **600.3 MB** | Hot: **618.8 MB** (re-downloads whole tar archive)
+* **NRA Base (no prefetch)**: Cold: **737.2 MB** | Hot: **0.2 MB** (local block-level cache saves 99.9% bandwidth)
+* **NRA + Markov (prefetch=16)**: Cold: **1026.3 MB** (extra prefetching overhead) | Hot: **2.5 MB**
+* **NRA Full Stack**: Cold: **1004.0 MB** | Hot: **3.5 MB**
+*(Source: [Network Traffic Table](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L385-L393))*
+
+---
+
+## 🚀 Try It Now: Cloud Streaming Training
 
 <div align="center">
   <img src="docs/assets/demo_train.gif" alt="PyTorch Training from Cloud" width="800"/>
@@ -97,7 +124,7 @@ def transform_fn(raw_bytes):
         transforms.ToTensor(),
     ])(img)
 
-# 5 GB dataset, 101,000 images — streamed from Hugging Face, not downloaded
+# 5 GB dataset, 101,000 images — streamed via HTTP Range from Hugging Face
 dataset = NRAMapDataset(
     "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra",
     transform=transform_fn,
@@ -105,7 +132,7 @@ dataset = NRAMapDataset(
 )
 loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
 
-print(f"✅ {len(dataset)} images. Training starts NOW — 0 bytes on your SSD!")
+print(f"✅ {len(dataset)} images ready for training.")
 for batch in loader:
     pass  # batch shape: [32, 3, 224, 224] — ready for ResNet, ViT, etc.
 ```
@@ -118,25 +145,18 @@ for batch in loader:
   <img src="docs/assets/demo_convert.gif" alt="Convert tar.gz to NRA" width="800"/>
 </div>
 
-Already have a `tar.gz` or `zip` dataset on Hugging Face (or S3)? NRA can **convert it live** and stream the result — still faster than downloading the original:
+Already have a `tar.gz` or `zip` dataset? Convert to NRA for cloud-streamable random access:
 
 ```bash
-# Convert any tar.gz to NRA in 1-3 seconds (Zero-Disk I/O, pure RAM)
 nra-cli convert --input dataset.tar.gz --output dataset.nra
 
-# Then stream directly from the cloud
+# Then stream directly from any HTTP server
 python examples/stream_from_cloud.py --url https://your-server.com/dataset.nra
 ```
 
-<div align="center">
-  <img src="docs/assets/end_to_end_migration_en.png" alt="Cold Start: Unpacking to Disk vs NRA Zero-Disk" width="800"/>
-</div>
-
-> Converting `Tar.gz → NRA` takes **0.71 seconds** vs **8.35 seconds** to unpack to SSD. That's **11x faster**, and you never touch the filesystem.
-
 ---
 
-## 🏗️ How Cloud Architecture Works (Zero-Disk I/O)
+## 🏗️ How Cloud Streaming Works
 
 ```mermaid
 sequenceDiagram
@@ -192,9 +212,9 @@ loader = DataLoader(dataset, batch_size=32, num_workers=4)
 Why should your company transition to NRA?
 
 ### ✅ Pros (Why it makes business sense)
-- **Zero GPU Idle Time:** Your $30,000 GPUs no longer wait for the hard drive. Data is fed directly into memory at CPU speeds.
+- **Reduced GPU Idle Time:** Data is streamed directly into memory via HTTP Range, reducing I/O wait compared to full-download workflows.
 - **S3 Storage Savings:** Thanks to built-in CDC deduplication, forks of your LLM models and backups will take 80% less space.
-- **Instant Conversion:** Migrating legacy archives (`ZIP -> NRA` or `Tar.gz -> NRA`) happens "on the fly" in the CPU cache in just 1-3 seconds.
+- **Fast Conversion:** Migrating legacy archives (`ZIP -> NRA` or `Tar.gz -> NRA`) is straightforward via CLI.
 - **Security:** Built-in enterprise-grade AES-256-GCM encryption.
 
 ### ❌ Cons (Being Honest)
@@ -203,15 +223,11 @@ Why should your company transition to NRA?
 
 ---
 
-## 🛠️ The NRA Ecosystem
+## 🛠️ Tools
 
-We built a complete suite of tools for seamless integration:
-
-1. **Python SDK ([`pip install nra`](https://pypi.org/project/nra/)):** Integration into PyTorch and TensorFlow.
-2. **NRA CLI (`cargo install nra-cli`):** Console utility for servers. Allows unpacking, packing, streaming, and **verifying** archives directly from the terminal.
-3. **NRA GUI:** An elegant desktop application (Windows/Mac/Linux) for visual archive management. *(Currently in development: [zevatov/nra-manager-pro](https://github.com/zevatov/nra-manager-pro))*
-4. **FUSE Mount:** Mount `.nra` archives like standard virtual USB drives directly into your filesystem (`nra-cli mount`).
-5. **🤗 Hugging Face Benchmarks:** [zevatov/nra-benchmarks](https://huggingface.co/datasets/zevatov/nra-benchmarks) — ready-to-use NRA-formatted datasets (Food-101, Wikitext, Pokemon, Minds14, GPT-2) for instant cloud training.
+1. **Python SDK ([`pip install nra`](https://pypi.org/project/nra/)):** PyTorch DataLoader integration (MapDataset, IterableDataset, DDP support).
+2. **NRA CLI (`cargo install nra-cli`):** Pack, unpack, convert, stream, and verify archives from the terminal.
+3. **🤗 Hugging Face Benchmarks:** [zevatov/nra-benchmarks](https://huggingface.co/datasets/zevatov/nra-benchmarks) — ready-to-use NRA-formatted datasets.
 
 ---
 
@@ -219,13 +235,14 @@ We built a complete suite of tools for seamless integration:
 
 | Milestone | Status | Description |
 |-----------|--------|-------------|
-| **v2.0.0** Base | ✅ Released | NRA Format Spec: Solid-block Zstd/LZ4 compression, B+ Tree / Flat Binary manifest, CDC deduplication, AES-256-GCM encryption, Lock-Free MVCC Reader, Zero-Copy Photon Pipeline |
-| **v2.0.1** Stabilization | ✅ Released | Python SDK (`CloudArchive` streaming, PyTorch DataLoader integration), CLI (`pack`, `unpack`, `convert`, `mount`, `push`), Delta Updates, NRA Registry |
-| **v2.1.0** Lensing + Markov | ✅ Released | Gravitational Lensing Layout (Hilbert-curve file ordering), Markov-Chain Speculative Prefetch, Async SHM Ring Buffer, Cooperative Decompression Table |
-| **v2.2.0** io_uring SQPOLL | ✅ Released | Kernel Bypass io_uring with SQPOLL mode (Linux), Registered Buffers & Files, zero-syscall I/O path |
-| **v2.3.0** Metamorphic Codec | ✅ Released | Adaptive `.nra.hot` rewrite (Zstd → LZ4 → raw), Holographic Progressive Loading, Hardware-Aware Curriculum Sorting, Cache-Line Alignment (`NRA\x04`) |
-| **v2.5.0** Thread Workers | ✅ Released | Free-Threaded Python 3.13+ (no-GIL) Thread Workers, `NRAThreadedDataLoader`, 118 450+ FPS throughput |
-| **v3.0.0** nra:// + MCP + GUI + RAG | 🔮 Far Horizon | `nra://` protocol standard, MCP AI-agent integration, cross-platform GUI (NRA Manager Pro), Edge WASM streaming, AI-Prefetcher |
+| **v2.0.0** Base | ✅ Released | Solid-block Zstd compression, B+ Tree / Flat Binary manifest, CDC deduplication, AES-256-GCM encryption |
+| **v2.0.1** Stabilization | ✅ Released | Python SDK (CloudArchive, PyTorch DataLoader), CLI, Delta Updates |
+| **v2.1.0** Hilbert Sort + Markov | ✅ Released | Hilbert-curve file ordering, Markov-Chain speculative prefetch, SHM ring buffer |
+| **v2.2.0** io_uring SQPOLL | ✅ Released | Linux io_uring with SQPOLL mode, registered buffers & files |
+| **v2.3.0** Hot Cache | ✅ Released | SSD hot-cache repacking (Zstd → raw), progressive loading |
+| **v2.5.0** Thread Workers | ✅ Released | Free-Threaded Python 3.13+ (no-GIL) Thread Workers |
+| **v2.6.0** Trust | ✅ Released | Prefetch dedup fix, benchmark methodology overhaul, de-marketing |
+| **v3.0.0** Architecture | 🔮 Planned | Two-level block layout (Block Group + Chunk), semantic dedup |
 
 ---
 

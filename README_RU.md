@@ -5,7 +5,7 @@
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-2.5.2-brightgreen)](https://pypi.org/project/nra/2.5.2/)
+  [![PyPI - Version](https://img.shields.io/badge/latest-2.6.0-brightgreen)](https://pypi.org/project/nra/2.6.0/)
   [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
@@ -50,6 +50,37 @@ NRA v2.5.2 — **единственный** формат, который наб�
 </div>
 
 > **Подробнее:** [Полный Технический Whitepaper](docs/nra_whitepaper_ru.md) с 8 графиками бенчмарков.
+
+---
+
+## 📊 Бенчмарки облачного стриминга (v2.6.0)
+
+Мы оценили производительность NRA на удаленном облачном архиве, размещенном на Hugging Face, с использованием клиента на macOS. Все приведенные ниже данные верифицированы в официальном отчете о бенчмарке: [NRA_Benchmark_v2_2026_06_18_v2.6.0.md](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md).
+
+### 1. Сравнение размеров архивов (Сжатие)
+Встроенная дедупликация (CDC) и сжатие Zstd значительно уменьшают объем датасета.
+* MNIST: **17.32 MB** против TAR **117.20 MB** (сжатие до 0.148x)
+* CIFAR-10: **113.18 MB** против TAR **194.41 MB** (сжатие до 0.582x)
+* Speech Commands: **44.49 MB** против TAR **148.38 MB** (сжатие до 0.300x)
+* Imagenette: **505.78 MB** против TAR **514.50 MB** (сжатие до 0.983x)
+* Смешанный датасет (Mixed): **43.47 MB** против TAR **135.36 MB** (сжатие до 0.321x)
+*(Источник: [Сравнение размеров](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L9-L16))*
+
+### 2. Чистая производительность I/O (Imagenette, Эпоха 1 против Эпохи 2)
+Сравнение пропускной способности загрузки батчей (FPS) между «холодной» фазой (сетевой стриминг) и «горячей» фазой (кэш в RAM).
+* **WebDataset HTTP**: Холодная: **52.9 ± 22.8 FPS** | Горячая: **51.0 ± 44.7 FPS**
+* **NRA Base (без префетча)**: Холодная: **41.5 ± 6.7 FPS** | Горячая: **16605.5 ± 2400.9 FPS** (ускорение в 325.6x на горячую)
+* **NRA + Markov (prefetch=16)**: Холодная: **48.7 ± 9.0 FPS** (спекулятивный префетч дает **+17.3%** ускорения на холодную) | Горячая: **21474.3 ± 1249.7 FPS**
+* **NRA Full Stack**: Холодная: **51.0 ± 23.2 FPS** | Горячая: **16406.4 ± 703.9 FPS**
+*(Источник: [Таблица производительности I/O](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L20-L28))*
+
+### 3. Потребление сетевого трафика (Imagenette)
+Суммарный объем переданных данных по сети за одну эпоху обучения.
+* **WebDataset HTTP**: Холодная: **600.3 MB** | Горячая: **618.8 MB** (каждую эпоху заново скачивает tar-архив целиком)
+* **NRA Base (без префетча)**: Холодная: **737.2 MB** | Горячая: **0.2 MB** (локальный кэш блоков экономит 99.9% трафика)
+* **NRA + Markov (prefetch=16)**: Холодная: **1026.3 MB** (оверхед на избыточный префетч) | Горячая: **2.5 MB**
+* **NRA Full Stack**: Холодная: **1004.0 MB** | Горячая: **3.5 MB**
+*(Источник: [Таблица потребления трафика](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L385-L393))*
 
 ---
 
@@ -167,19 +198,18 @@ sequenceDiagram
 
 ---
 
-## 🗺️ Roadmap
+## 🗺️ Дорожная карта (Roadmap)
 
-| Этап | Статус | Описание |
-|------|--------|----------|
-| **1.0** Ядро | ✅ Выпущено | NRA Format Spec v4.5: Solid-block Zstd/LZ4 сжатие, B+ Tree манифест, CDC дедупликация, AES-256-GCM шифрование |
-| **1.0** Python SDK | ✅ Выпущено | `CloudArchive` стриминг, интеграция с PyTorch DataLoader, `pip install nra` |
-| **1.0** CLI | ✅ Выпущено | `pack`, `unpack`, `convert`, `stream-beta`, `mount` (FUSE), `verify-beta`, `push` |
-| **1.0** Delta Updates | ✅ Выпущено | `nra-cli append` — дозапись новых данных в существующие `.nra` архивы без полной пересборки |
-| **1.0** NRA Registry | ✅ Выпущено | Приватный self-hosted реестр (`nra-registry-server`) + `nra-cli push` |
-| **1.1** NRA Manager Pro | 🔧 В разработке | Кроссплатформенное GUI-приложение (Windows/Mac/Linux) с drag-and-drop управлением архивами |
-| **1.2** Managed NRA CDN | 📋 Планируется | Edge-кэширующий прокси для корпоративных дата-центров — доставка с нулевой задержкой |
-| **1.3** Streaming Converter | 📋 Планируется | Живая конвертация удалённых `tar.gz`/`zip` в NRA на лету, без промежуточного хранения |
-| **2.0** Мультиплатформенные Wheels | 📋 Планируется | Готовые пакеты для Linux/Windows/Mac на PyPI (установка без Rust toolchain) |
+| Milestone | Статус | Описание |
+|-----------|--------|-------------|
+| **v2.0.0** Base | ✅ Выпущено | Сжатие Solid-block Zstd, B+ Tree / Flat Binary манифест, CDC дедупликация, шифрование AES-256-GCM |
+| **v2.0.1** Stabilization | ✅ Выпущено | Python SDK (CloudArchive, PyTorch DataLoader), CLI, дельта-обновления |
+| **v2.1.0** Hilbert Sort + Markov | ✅ Выпущено | Упорядочивание файлов по кривой Гильберта, спекулятивный префетч на цепях Маркова, кольцевой буфер SHM |
+| **v2.2.0** io_uring SQPOLL | ✅ Выпущено | Поддержка Linux io_uring в режиме SQPOLL, зарегистрированные буферы и файлы |
+| **v2.3.0** Hot Cache | ✅ Выпущено | Пересборка горячего кэша на SSD (Zstd → raw), прогрессивная загрузка |
+| **v2.5.0** Thread Workers | ✅ Выпущено | Потоковые воркеры на Free-Threaded Python 3.13+ (no-GIL) |
+| **v2.6.0** Trust | ✅ Выпущено | Исправление дедупликации prefetch, аудит методологии бенчмарков, демаркетизация |
+| **v3.0.0** Architecture | 🔮 Planned | Двухуровневая разметка блоков (Block Group + Chunk), семантическая дедупликация |
 
 ---
 

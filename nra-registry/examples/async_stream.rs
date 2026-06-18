@@ -10,7 +10,7 @@ async fn main() {
     let streamer = HttpRandomAccess::new(url);
     
     let start_time = Instant::now();
-    let reader_result = AsyncBetaReader::open(streamer).await;
+    let reader_result = AsyncBetaReader::open(streamer, None).await;
     
     match reader_result {
         Ok(reader) => {

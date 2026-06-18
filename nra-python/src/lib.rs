@@ -413,6 +413,7 @@ pub struct CloudArchive {
     // reqwest::Client, etc.) must be dropped while the Runtime is still alive.
     rt: Arc<tokio::runtime::Runtime>,
     inner: Arc<AsyncBetaReader<HttpRandomAccess>>,
+    prefetch_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[pymethods]
@@ -439,6 +440,7 @@ impl CloudArchive {
             // must be dropped BEFORE the Runtime rt is shut down.
             rt,
             inner: Arc::new(reader),
+            prefetch_handle: std::sync::Mutex::new(None),
         })
     }
 
@@ -550,10 +552,17 @@ impl CloudArchive {
     /// This allows background tasks to prefetch blocks sequentially in advance,
     /// matching the exact request pattern of the DataLoader.
     pub fn set_prefetch_schedule(&self, upcoming_file_ids: Vec<String>) {
+        {
+            let mut lock = self.prefetch_handle.lock().unwrap();
+            if let Some(handle) = lock.take() {
+                handle.abort();
+            }
+        }
+
         let inner = self.inner.clone();
         let rt = self.rt.clone();
         
-        rt.spawn(async move {
+        let handle = rt.spawn(async move {
             let refs: Vec<&str> = upcoming_file_ids.iter().map(|s| s.as_str()).collect();
             let offsets = inner.next_block_offsets(&refs, refs.len());
             
@@ -561,7 +570,6 @@ impl CloudArchive {
             let (tx, mut rx) = tokio::sync::mpsc::channel(100);
             
             for offset in offsets {
-                // Determine prefetch concurrency dynamically based on the current network RTT at each step
                 loop {
                     let rtt = inner.metrics_snapshot().rtt_ms;
                     let concurrency = if rtt == 0 {
@@ -580,7 +588,6 @@ impl CloudArchive {
                         break;
                     }
                     
-                    // Too many tasks, wait for one to complete
                     if rx.recv().await.is_none() {
                         break;
                     }
@@ -596,7 +603,6 @@ impl CloudArchive {
                 });
             }
             
-            // Wait for remaining tasks to complete
             while active_tasks > 0 {
                 if rx.recv().await.is_none() {
                     break;
@@ -604,6 +610,32 @@ impl CloudArchive {
                 active_tasks -= 1;
             }
         });
+
+        self.prefetch_handle.lock().unwrap().replace(handle);
+    }
+
+    pub fn read_block_decompressed(&self, py: Python<'_>, block_offset: u64) -> PyResult<PyObject> {
+        let inner = self.inner.clone();
+        let rt = self.rt.clone();
+        let result = py.allow_threads(move || {
+            rt.block_on(async move {
+                inner.read_block_decompressed(block_offset).await
+            })
+        }).map_err(|e| PyIOError::new_err(format!("Failed to read decompressed block from cloud: {}", e)))?;
+
+        let py_bytes = pyo3::types::PyBytes::new_bound(py, &result);
+        Ok(py_bytes.into())
+    }
+}
+
+
+impl Drop for CloudArchive {
+    fn drop(&mut self) {
+        if let Ok(mut lock) = self.prefetch_handle.lock() {
+            if let Some(handle) = lock.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
