@@ -1,117 +1,46 @@
 ---
 license: mit
 task_categories:
-- image-classification
+  - image-classification
 language:
-- en
+  - en
 tags:
-- nra
-- neural-ready-archive
-- streaming
-- zero-download
-- cifar10
-- rust
-- pytorch
+  - nra
+  - neural-ready-archive
+  - cifar10
+  - research-prototype
+  - archived
+  - postmortem
+  - rust
+  - pytorch
 size_categories:
-- 10K<n<100K
+  - 10K<n<100K
 ---
 
-# 🧬 CIFAR-10 in NRA Format — Zero-Download Cloud Training
+# 🧬 CIFAR-10 in NRA Format (Archived R&D Artifact — EOL Dec 2026)
 
-<div align="center">
+> [!IMPORTANT]
+> **End of Active Support (December 2026):** Active development and maintenance of the `.nra` format have **officially ended**. This dataset (`cifar10.nra`) is preserved strictly as an **archived R&D prototype artifact** for historical reproducibility and the engineering postmortem at **[github.com/zevatov/NRA](https://github.com/zevatov/NRA)**.
+>
+> - **Do not adopt `.nra` for new ML pipelines.** Use **[Lance v2 (Blob v2)](https://github.com/lancedb/lance)**, **[Hugging Face Xet](https://huggingface.co/docs/hub/xet)**, **[Lightning LitData](https://github.com/Lightning-AI/litdata)**, or **[WebDataset + `wids`](https://github.com/webdataset/webdataset)**.
+> - **Legacy PyPI Warning:** `pip install nra` (`1.0.2`, April 2026) is unmaintained and lacks September–October 2026 security fixes.
 
-[![PyPI](https://img.shields.io/badge/pip_install_nra-1.0.3-blue)](https://pypi.org/project/nra/1.0.3/)
-[![GitHub](https://img.shields.io/badge/GitHub-zevatov%2FNRA-black?logo=github)](https://github.com/zevatov/NRA)
-[![License](https://img.shields.io/badge/license-MIT-green)](https://opensource.org/licenses/MIT)
+## 📊 Empirical Context (From the Postmortem)
 
-</div>
+Packing CIFAR-10 (`60,000` 32×32 images) into Zstd solid blocks reduced archive footprint compared to uncompressed TAR (`113.18 MB` vs `194.41 MB` in the June 2026 benchmark corpus). However, HTTP Range streaming under global shuffle produced **`623.5 MB`** cold-epoch network transfer vs **`106.3 MB`** for sequential WebDataset (`~5.9×` egress amplification) due to solid-block read amplification and file-level worker sharding.
 
-This dataset contains **CIFAR-10** (60,000 images, ~170 MB) packaged in the **NRA (Neural Ready Archive)** format — a next-generation binary format built in Rust for the AI era.
+Full methodology, numbers, and root causes are documented in [github.com/zevatov/NRA](https://github.com/zevatov/NRA).
 
-> 💡 **Looking for a larger dataset?** Try our [**Food-101 (5 GB)**](https://huggingface.co/datasets/zevatov/nra-food101) — 101,000 high-resolution food images in NRA format.
-
-## 🚀 Why This Matters
-
-**You DO NOT need to download this dataset.** NRA streams data directly into your PyTorch `DataLoader` via HTTP Range requests. Only the exact 4MB blocks your model needs are fetched on-the-fly.
-
-| Metric | Traditional (tar.gz) | NRA (this dataset) |
-|--------|---------------------|-------------------|
-| Time to first batch | ~30 sec (download + unpack) | **150 ms** |
-| Local disk space | 170 MB | **0 bytes** |
-| Random file access | Impossible | **O(1) instant** |
-
----
-
-## ⚡ Quick Start
-
-```bash
-pip install nra torch
-```
-
-```python
-import nra
-
-# Connect to this archive — nothing is downloaded!
-archive = nra.BetaArchive(
-    "https://huggingface.co/datasets/zevatov/nra-cifar10/resolve/main/cifar10.nra"
-)
-
-# Instantly fetch any file via HTTP Range (O(1))
-image_bytes = archive.read_file("train/00499_truck.png")
-print(f"Got {len(image_bytes)} bytes — streamed from Hugging Face!")
-```
-
-### Full PyTorch DataLoader Example
-
-```python
-import nra
-import torch
-from torch.utils.data import Dataset, DataLoader
-
-class NraStreamDataset(Dataset):
-    def __init__(self, url):
-        self.archive = nra.BetaArchive(url)
-        self.file_ids = self.archive.file_ids()
-        
-    def __len__(self):
-        return len(self.file_ids)
-        
-    def __getitem__(self, idx):
-        raw_bytes = self.archive.read_file(self.file_ids[idx])
-        return torch.tensor([len(raw_bytes)], dtype=torch.float32)
-
-dataset = NraStreamDataset(
-    "https://huggingface.co/datasets/zevatov/nra-cifar10/resolve/main/cifar10.nra"
-)
-loader = DataLoader(dataset, batch_size=256, num_workers=4)
-
-print(f"✅ {len(dataset)} files ready. Training starts NOW — zero bytes on your SSD!")
-for batch in loader:
-    pass  # Your model trains here
-```
-
----
-
-## 📊 Dataset Details
+## 📦 Hosted File & Details
 
 | Field | Value |
-|-------|-------|
-| **Source** | CIFAR-10 (Krizhevsky, 2009) |
-| **Format** | `.nra` (Neural Ready Archive v4.5) |
-| **Images** | 60,000 (32×32 RGB) |
-| **Classes** | 10 |
-| **Compression** | Zstd (level 15) + CDC deduplication |
-| **NRA SDK** | `pip install nra==1.0.3` |
+|---|---|
+| **File** | `cifar10.nra` |
+| **Source** | CIFAR-10 (Krizhevsky, 2009) — 60,000 images, 10 classes |
+| **Format** | `.nra` (early prototype archive; format support ended Dec 2026) |
+| **Paired `.nra` / `.tar` v2.6.0 Corpus** | [`zevatov/nra-benchmark-v2`](https://huggingface.co/datasets/zevatov/nra-benchmark-v2) |
 
----
+## 📄 References & License
 
-## 📚 Learn More
-
-- 🏠 **[GitHub Repository](https://github.com/zevatov/NRA)** — Full source code, benchmarks, whitepapers
-- 📦 **[PyPI Package](https://pypi.org/project/nra/)** — `pip install nra`
-- 🍕 **[Food-101 NRA (5 GB)](https://huggingface.co/datasets/zevatov/nra-food101)** — Larger dataset for serious benchmarking
-- 📄 **[Technical Whitepaper](https://github.com/zevatov/NRA/blob/main/docs/nra_whitepaper.md)** — Architecture deep-dive
-
-## License
-
-This dataset and the NRA format are released under the **MIT License**.
+- **GitHub Postmortem & Source (`2.7.0`):** [github.com/zevatov/NRA](https://github.com/zevatov/NRA)
+- **License:** MIT

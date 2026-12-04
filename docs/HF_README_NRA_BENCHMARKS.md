@@ -9,85 +9,51 @@ language:
 tags:
   - nra
   - neural-ready-archive
-  - streaming
-  - zero-download
-  - deduplication
-  - benchmark
+  - research-prototype
+  - archived
+  - postmortem
+  - rust
+  - pytorch
 size_categories:
-  - 100K<n<1M
+  - 10K<n<100K
 ---
 
-# 🧬 NRA Benchmark Datasets
+# 🧬 NRA Benchmark Datasets (Archived R&D Artifact — EOL Dec 2026)
 
-**All benchmark datasets for [Neural Ready Archive (NRA)](https://github.com/zevatov/NRA) — the Rust-native streaming format for ML training.**
+> [!IMPORTANT]
+> **End of Active Support (December 2026):** Active development and maintenance of the `.nra` format have **officially ended**. This Hugging Face repository is preserved strictly as an **archived R&D artifact** accompanying the engineering postmortem and future academic research at **ITMO University**.
+>
+> - **Full Postmortem & Source (`2.7.0` snapshot):** [github.com/zevatov/NRA](https://github.com/zevatov/NRA)
+> - **Recommended Production Alternatives (2026+):** [Lance v2 (Blob v2)](https://github.com/lancedb/lance), [Hugging Face Xet](https://huggingface.co/docs/hub/xet) + Parquet CDC, [Lightning LitData](https://github.com/Lightning-AI/litdata), [WebDataset + `wids`](https://github.com/webdataset/webdataset)
+> - **Legacy PyPI Warning:** `pip install nra` (`1.0.2`, April 2026) is an unmaintained early prototype without the September–October 2026 security fixes. Do not use it in production.
 
-Train on gigabytes of real data **without downloading a single byte**. NRA replaces `tar.gz` and `zip` for the AI era.
+## 📦 Hosted Files (Preserved for Reproducibility)
 
-## 📦 Available Datasets
+Files physically hosted in `zevatov/nra-benchmarks`:
 
-| File | Domain | Source | Files | Size |
-|------|--------|--------|-------|------|
-| `food-101.nra` | 🖼️ Vision | [ethz/food101](https://huggingface.co/datasets/ethz/food101) | 101,000 images | 4.7 GB |
-| `wikitext.nra` | 📝 Text | [Salesforce/wikitext](https://huggingface.co/datasets/Salesforce/wikitext) | 23,767 text files | 7.6 MB |
-| `pokemon.nra` | 🎨 Multimodal | [svjack/pokemon-blip-captions-en-zh](https://huggingface.co/datasets/svjack/pokemon-blip-captions-en-zh) | 833 image+text pairs | 329 MB |
-| `minds14.nra` | 🎵 Audio | [PolyAI/minds14](https://huggingface.co/datasets/PolyAI/minds14) | 563 WAV files | 37 MB |
-| `gpt2-weights.nra` | 🧠 Tensors | [openai-community/gpt2](https://huggingface.co/openai-community/gpt2) | Model weights | 448 MB |
-| `synthetic.nra` | 🧪 Synthetic | Generated locally | 100K mixed files | 449 MB |
+| File | Domain | Notes |
+|---|---|---|
+| `wikitext.nra` | Text | Early `.nra` archive sample (WikiText) |
+| `pokemon.nra` | Multimodal | Early image + caption `.nra` archive sample |
+| `minds14.nra` | Audio | Early WAV `.nra` archive sample (MInDS-14) |
+| `gpt2-weights.nra` | Model weights | Early `.nra` archive sample (GPT-2 weights) |
+| `synthetic.nra` | Synthetic | Synthetic mixed benchmark fixture |
 
-## 🚀 Quick Start (Zero-Download Training)
+*(For the June 2026 `.nra` vs `.tar` paired evaluation files used in the systems postmortem — CIFAR-10, Imagenette, Speech Commands, MNIST, WikiText-103, and Mixed — see [`zevatov/nra-benchmark-v2`](https://huggingface.co/datasets/zevatov/nra-benchmark-v2).)*
 
-```bash
-pip install nra torch
-```
+## 🔍 Inspecting From Source
 
-```python
-import nra
-from torch.utils.data import Dataset, DataLoader
-
-class NRAStreamDataset(Dataset):
-    def __init__(self, url):
-        self.archive = nra.CloudArchive(url)
-        self.file_ids = self.archive.file_ids()
-
-    def __len__(self):
-        return len(self.file_ids)
-
-    def __getitem__(self, idx):
-        return self.archive.read_file(self.file_ids[idx])
-
-# Stream Food-101 (4.7 GB) directly from HuggingFace — 0 bytes on your SSD
-dataset = NRAStreamDataset(
-    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra"
-)
-loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
-
-for batch in loader:
-    pass  # Training starts instantly!
-```
-
-## 📊 Why NRA?
-
-| | **tar.gz** | **ZIP** | **NRA** |
-|---|:---:|:---:|:---:|
-| Stream from cloud | ❌ | ❌ | ✅ Any file |
-| Random access O(1) | ❌ | ⚠️ Slow | ✅ |
-| Deduplication | ❌ | ❌ | ✅ 4-8x savings |
-| Encryption (AES-256) | ❌ | ⚠️ Weak | ✅ Per-block |
-| Time to first batch (5 GB) | ~7 min | ~7 min | **0.6 sec** |
-
-## 🔍 Verify Integrity
+To inspect or benchmark these archived `.nra` artifacts safely, build the `2.7.0` research snapshot from source rather than installing legacy PyPI `1.0.2`:
 
 ```bash
-cargo install nra-cli
-nra-cli verify-beta --input food-101.nra
-# ✅ VERIFICATION PASSED — 101,000 files OK (CRC32 + BLAKE3)
+git clone https://github.com/zevatov/NRA.git
+cd NRA
+cargo test --workspace --exclude nra-python --all-targets
+cargo run --release -p nra-cli -- --help
 ```
 
-## 📄 Full Documentation
+## 📄 References & License
 
-- [Technical Whitepaper](https://github.com/zevatov/NRA/blob/main/docs/nra_whitepaper.md)
-- [GitHub Repository](https://github.com/zevatov/NRA)
-
-## License
-
-MIT
+- **Postmortem & Empirical Findings:** [README.md](https://github.com/zevatov/NRA/blob/main/README.md)
+- **Canonical Closeout Roadmap:** [NRA_ROADMAP_2026-12-04.md](https://github.com/zevatov/NRA/blob/main/docs/NRA_ROADMAP_2026-12-04.md)
+- **License:** MIT

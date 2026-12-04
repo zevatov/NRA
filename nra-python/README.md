@@ -3,11 +3,13 @@
   <p><b>The 21st Century Data Format for the AI Era. Forget about <code>tar.gz</code> and <code>zip</code>.</b></p>
 
   [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
+  [![Rust](https://img.shields.io/badge/rust-stable%20%2F%20edition%202024-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
   [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Dataset-yellow)](https://huggingface.co/datasets/zevatov/nra-cifar10)
   [![GitHub](https://img.shields.io/badge/GitHub-zevatov%2FNRA-black?logo=github)](https://github.com/zevatov/NRA)
 </div>
+
+> **Archived Research Prototype — End of Active Support (2026-12-04):** Active product development and support of the `.nra` archive format have officially ended. Source version **`2.7.0`** in this repository is an unreleased final research snapshot; the published PyPI package (`pip install nra`, **`1.0.2`**, April 2026) is an unmaintained legacy prototype without `2.7.0` security fixes. Everything below from the v1/v4.5 era is preserved strictly as historical archive material — read the root [**Systems Postmortem & Architecture Overview (`../README.md`)**](../README.md) and [**Canonical Closeout Roadmap (`../docs/NRA_ROADMAP_2026-12-04.md`)**](../docs/NRA_ROADMAP_2026-12-04.md) for verified benchmarks and recommended 2026+ alternatives (**Lance v2**, **HF Xet**, **Lightning LitData**, **WebDataset/wids**).
 
 <br/>
 
@@ -17,7 +19,9 @@ Traditional archiving formats (`ZIP`, `Tar.gz`) were designed in the 90s for flo
 
 ---
 
-## ⚡ Why Legacy Formats Are Dead (Our Benchmarks)
+## ⚡ Packing Benchmarks (historical, v4.5 era)
+
+> Historical v1/v4.5-era numbers below — kept for reference, not the current 2.7.0 contract.
 
 We ran a stress test on 60,000 small files (CIFAR-10):
 
@@ -33,9 +37,11 @@ We ran a stress test on 60,000 small files (CIFAR-10):
 
 ---
 
-## 🏆 Competitive Radar: NRA vs Everyone
+## 🏆 Competitive Radar (historical, v4.5 era)
 
-NRA v4.5 is the **only** format that scores maximum across **all** technical parameters:
+> Historical v4.5-era marketing chart — not the current release contract.
+
+Historical v4.5-era claim: NRA was presented as the **only** format scoring maximum across **all** technical parameters:
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/zevatov/NRA/main/docs/assets/radar.gif" alt="NRA Competitive Radar" width="700"/>
@@ -48,8 +54,29 @@ NRA v4.5 is the **only** format that scores maximum across **all** technical par
 ### Use our ready-made dataset on Hugging Face
 
 ```bash
-pip install nra torch
+pip install nra
+pip install 'nra[torch]'   # optional PyTorch extras
 ```
+
+Required dependencies are empty: the wheel is the PyO3 cdylib. Optional extras:
+
+| Extra | Packages |
+| --- | --- |
+| `torch` | `torch` |
+| `hf` | `datasets` |
+| `numpy` | `numpy` |
+| `jax` / `tf` | `jax` / `tensorflow` |
+| `all` | union of the above |
+
+Clean-wheel check (no torch installed):
+
+```bash
+python -c "import nra"
+python -c "import nra_datasets"
+python3 -m pytest -q nra-python/tests
+```
+
+`import nra_datasets` does not import torch. Tests that need extras use `pytest.importorskip`.
 
 ```python
 import nra
@@ -116,7 +143,9 @@ Zstd decompress in RAM  →  raw bytes  →  GPU tensor
 
 ---
 
-## 🗺️ Roadmap
+## 🗺️ Roadmap (historical, v4.5 era)
+
+> Historical v1.x/v4.5-era roadmap — superseded by the [repository roadmap](../docs/NRA_ROADMAP_2026-09-21.md). Not the current contract.
 
 | Milestone | Status |
 |-----------|--------|

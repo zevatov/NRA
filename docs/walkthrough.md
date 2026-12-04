@@ -1,9 +1,12 @@
 # High-Performance Systems Walkthrough: NRA v2.0 - v2.3 (Performance Tiers v2.2 & v2.3)
 
+> [!IMPORTANT]
+> **Historical document — not the 2.7.0 release contract.** This walkthrough describes NRA v2.0–v2.3 tiers and v6.0–v6.6 internal test iterations, which are not product SemVer releases. Benchmark numbers are preserved as recorded and are not the current 2.7.0 benchmark baseline.
+
 This technical specification details the architectural implementation, benchmarking methodology, and system design tradeoffs of the **Neural Ready Archive (NRA) v2.0 - v2.3** optimization tiers. The core objective of the NRA format is to significantly reduce input pipeline bottlenecks in Deep Learning training workflows by resolving CPU metadata parsing overhead, Inter-Process Communication (IPC) bottlenecks, and redundant Zstd/LZ4 decompression cycles across concurrent dataloading worker processes.
 
 > [!NOTE]
-> Подробные физические результаты крупномасштабного E2E-тестирования версий NRA v6.0 – v6.6 на удаленных GPU-нодах NVIDIA RTX 5090 Blackwell и локальных macOS-системах собраны в документе [NRA_BENCHMARK_REPORTS_COMBINED.md](file:///Users/stanislav/Desktop/проекты/NRA/nra/docs/NRA_BENCHMARK_REPORTS_COMBINED.md).
+> Подробные физические результаты крупномасштабного E2E-тестирования внутренних тестовых итераций NRA v6.0 – v6.6 (внутренние итерации, не product SemVer-релизы) на удаленных GPU-нодах NVIDIA RTX 5090 Blackwell и локальных macOS-системах собраны в документе [NRA_BENCHMARK_REPORTS_COMBINED.md](NRA_BENCHMARK_REPORTS_COMBINED.md).
 
 ---
 
@@ -122,7 +125,7 @@ All comparative benchmarks were executed using a synthetic high-entropy image da
 
 ### 2.3 Comprehensive Benchmark Results (Throughput in FPS)
 
-The table below illustrates the raw data loading performance (samples loaded per second, or FPS) under warm cache conditions. All throughput metrics are reproducible using the global benchmark and micro-benchmark suites located at [global_benchmark.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/scripts/benchmarks/global_benchmark.py), [honest_benchmark.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/scripts/benchmarks/honest_benchmark.py), and [benchmark_pytorch_full.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/scripts/benchmark_pytorch_full.py).
+The table below illustrates the raw data loading performance (samples loaded per second, or FPS) under warm cache conditions. All throughput metrics are reproducible using the global benchmark and micro-benchmark suites located at [global_benchmark.py](../scripts/benchmarks/global_benchmark.py), [honest_benchmark.py](../scripts/benchmarks/honest_benchmark.py), and [benchmark_pytorch_full.py](../scripts/benchmark_pytorch_full.py).
 
 | Data Format & Pipeline Configuration | 0 Workers (CPython) | 2 Workers (Multiprocess) | 4 Workers (Multiprocess) | Latency p50 / p95 (ms) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -193,7 +196,7 @@ NRA extends beyond a simple file format, offering a complete data pipeline ecosy
 *   **Secure Path Sanitization:** Includes path traversal defenses to reject malicious directory modifications (`..`, absolute paths, null bytes) during tar extraction.
 
 ### 4.2 Zero-Dependency Model Context Protocol (MCP) Server
-To bridge the gap between high-performance data archives and Large Language Model (LLM) agents, we implemented an stdio-based **Model Context Protocol (MCP) Server** at [mcp_server.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-python/nra_datasets/mcp_server.py).
+To bridge the gap between high-performance data archives and Large Language Model (LLM) agents, we implemented an stdio-based **Model Context Protocol (MCP) Server** at [mcp_server.py](../nra-python/nra_datasets/mcp_server.py).
 *   **JSON-RPC over Stdio:** Operates with zero external dependencies (no third-party server packages required), handling incoming standard input streams and outputting structured JSON-RPC 2.0 lines.
 *   **Agent Tools Offered:**
     1.  `nra_manifest`: Retrieves metadata, file counts, and archive stats without downloading the blocks.
@@ -215,4 +218,4 @@ cd nra-python
 .venv/bin/python -m unittest test_tier5_universe.py
 ```
 
-All E2E validation suites compiled and executed successfully with **100% data integrity** under evaluated test profiles, establishing NRA as a production-ready, high-performance, and scientifically verifiable ML dataset storage platform for evaluated high-throughput workloads. Verified using [test_tier5_universe.py](file:///Users/stanislav/Desktop/проекты/NRA/nra/nra-python/test_tier5_universe.py).
+All E2E validation suites compiled and executed successfully with **100% data integrity** under evaluated test profiles, establishing NRA as a production-ready, high-performance, and scientifically verifiable ML dataset storage platform for evaluated high-throughput workloads. Verified using [test_tier5_universe.py](../nra-python/test_tier5_universe.py).

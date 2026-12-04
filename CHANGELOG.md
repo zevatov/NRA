@@ -1,5 +1,22 @@
 # CHANGELOG / ЖУРНАЛ ИЗМЕНЕНИЙ
 
+## [2.7.0] - 2026-12-04 — Final Research Snapshot (EOL / Archived)
+
+> **End of Active Format Support:** Active product development and maintenance of the `.nra` archive format ended on **2026-12-04**. Version `2.7.0` is preserved on GitHub `main` as a **source-only final research snapshot** (no `v2.7.0` git tag, no PyPI or crates.io release; PyPI remains at legacy `1.0.2`). See [`README.md`](README.md) and [`docs/NRA_ROADMAP_2026-12-04.md`](docs/NRA_ROADMAP_2026-12-04.md) for the full systems postmortem, late-2026 production alternatives, and deferred ITMO academic research scope.
+
+### Security & Correctness Hardening (Phase 0/1 & 177-Finding Audit)
+- **Authenticated Encryption (`crypto_version=1`, flag `0x200`):** AES-256-GCM writes use 12-byte CSPRNG nonces and bind AAD `NRA1||uuid||offset_le_u64` while keeping the 32-byte binary header (`FORMAT_VERSION = 3`). Legacy empty-AAD decrypt remains restricted to `crypto_version=0` (no dual-try). `StreamBetaWriter::finalize` records `summary.encrypted`, and `delta_pack` explicitly rejects encrypted archives (`InvalidInput`) before writing.
+- **Fail-Closed Reads, Packing & Zip-Slip Confinement (`P0-01`, `P0-07`, `P0-09`, `QA-B2`):** Ordinary `BetaReader::read_file` and sibling read paths return `Err` on corruption (lossy/zero fallback is strictly opt-in). Extraction enforces `safe_relative_path` confinement against path traversal (`..`, absolute paths, drive prefixes) and exits non-zero on failure. Packing fails closed on unreadable files, symlink loops, and `u32` size overflows.
+- **Canonical Integrity Verification (`QA-B1`, `QA-B4`):** `nra-cli verify-beta` verifies canonical embedded manifests and per-chunk BLAKE3 digests end-to-end.
+- **Bounded Parser Allocations (`limits.rs`, `P0-05`, `P0-06`):** Enforced strict parser and decompression caps (`MAX_MANIFEST_BYTES` 64 MiB, compressed block 32 MiB, uncompressed block 64 MiB, file 4 GiB, path 4096 bytes) so malformed inputs return clean errors instead of panicking or exhausting memory.
+- **SHM, Registry & DDP Fixes (`P1-16`, `QA-B3`):** POSIX SHM cache is opt-in (`NRA_SHM_CACHE=1`/`true`), created `0o600`, and gated to Unix (`#[cfg(target_family = "unix")]`), refusing foreign or group/world-writable segments. `nra-registry-server` tar upload validates regular files, sanitizes paths, enforces entry/byte caps, and cleans up partial outputs on HTTP 400. Fixed PyTorch DDP sampler `ZeroDivisionError` edge cases and FFI boundary panics.
+- **Python Packaging & Credential Hygiene:** Wheel required dependencies remain empty with optional extras (`torch`, `hf`, `numpy`, `jax`, `tf`, `all`), avoiding eager `torch` imports on `import nra_datasets`. Scratch Hugging Face scripts read `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` exclusively from environment variables.
+
+### Reproducible Benchmark Harness & CI Hygiene
+- **Benchmark Harness (`bench/harvest` Slice A):** Added schema-validated (`schema_version = 1`) reproducible local fixture generator and measurement harness (`local-fixture-v1`) with unit tests (`bench/harvest/tests`) preserved for future academic ablation studies.
+- **Gated CI/Release Workflows:** Added standalone `.github/workflows/ci.yml` (whitespace check, `rustfmt`, `clippy -D warnings`, workspace tests, Linux `maturin` wheel build + `pytest`) and gated tag-based release/publish workflows behind `vars.NRA_PUBLISH == 'true'`.
+- **Repository Cleanup & Postmortem Documentation (2026-12-04):** Removed ~225 MB of tracked font/asset duplicates (`.fonts*`, `docs/assets_old/`, draft README copies, `test_theme*`), rewrote `README.md`, `README_RU.md`, and `SECURITY.md` as an honest R&D Case Study & Systems Postmortem, and recorded canonical closeout decisions in `docs/NRA_ROADMAP_2026-12-04.md` and `docs/NRA_HANDOFF_NEXT_2026-12-04.md`.
+
 ## [v2.6.0] - 2026-06-18
 
 ### Исправления ошибок (Bug Fixes)
@@ -129,7 +146,7 @@
   - **BUG 14:** Задано нижнее ограничение на Lorentz-коэффициент `_active_ratio` равным `0.3` во избежание чрезмерного снижения частоты холографического чтения при росте задержек.
 
 ### Документация (Documentation)
-- Обновлены правила в [ai_rules.md](file:///Users/stanislav/Desktop/проекты/NRA/nra/ai_rules.md):
+- Обновлены правила в [ai_rules.md](ai_rules.md):
   - **Правило 61:** Синхронизация CUDA-потоков после nvcomp.
   - **Правило 62:** Запрет записи через Python Buffer Protocol на GPU буферы.
   - **Правило 63:** Процесс-безопасная Pickle/Fork сериализация датасетов и сэмплеров.

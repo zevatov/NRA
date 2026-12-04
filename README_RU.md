@@ -1,228 +1,214 @@
 <div align="center">
-  <h1>🧬 NRA (Neural Ready Archive)</h1>
-  <p><b>Формат данных 21 века для эпохи ИИ. Забудьте про <code>tar.gz</code> и <code>zip</code>.</b></p>
+  <h1>🧬 NRA — Neural Ready Archive</h1>
+  <p><b>Архивный R&amp;D-прототип и инженерный постмортем:<br/>Solid-архивный формат для ML-данных на Rust и PyO3 (FastCDC, Zstd, AES-256-GCM, HTTP Range)</b></p>
 
   **🌐 Language / Язык: [English](README.md) | [Русский](README_RU.md)**
 
-  [![PyPI version](https://img.shields.io/pypi/v/nra.svg)](https://pypi.org/project/nra/)
-  [![PyPI - Version](https://img.shields.io/badge/latest-2.6.0-brightgreen)](https://pypi.org/project/nra/2.6.0/)
-  [![Rust](https://img.shields.io/badge/rust-1.80+-blue.svg)](https://www.rust-lang.org)
+  [![Status](https://img.shields.io/badge/status-archived%20%2F%20EOL%20(Dec%202026)-critical)](docs/NRA_ROADMAP_2026-12-04.md)
+  [![Source Snapshot](https://img.shields.io/badge/source%20snapshot-2.7.0%20(unreleased)-informational)](CHANGELOG.md)
+  [![Legacy PyPI](https://img.shields.io/badge/PyPI%20legacy-1.0.2%20(unmaintained)-orange)](https://pypi.org/project/nra/)
+  [![Rust](https://img.shields.io/badge/rust-stable%20%2F%20edition%202024-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-  [![HuggingFace](https://img.shields.io/badge/🤗_HuggingFace-Datasets-yellow)](https://huggingface.co/datasets/zevatov/nra-benchmarks)
-</div>
-
-<div align="center">
-  <img src="docs/assets/demo_ru.gif" alt="NRA Cloud Streaming Demo" width="800"/>
-</div>
-
-<br/>
-
-Традиционные архиваторы (`ZIP`, `Tar.gz`) создавались в 90-х годах для дискет. Сегодня они являются главным **бутылочным горлышком** IT-инфраструктуры. Они заставляют вас скачивать 500 ГБ датасеты целиком, не умеют читать файлы из облака по частям и заставляют дорогие видеокарты (GPU) простаивать в ожидании данных.
-
-**NRA (Neural Ready Archive)** — это бинарный формат нового поколения. Он объединяет энтерпрайз-дедупликацию, сверхбыстрое сжатие Zstd и B+ Tree индексы, чтобы вы могли обучать нейросети прямо из публичного облака.
-
----
-
-## ⚡ Почему старые форматы мертвы? (Наши Бенчмарки)
-
-Мы провели стресс-тест на 60,000 мелких файлов (CIFAR-10) на Mac OS:
-
-| Формат | Время Упаковки | Скорость "Холодного Старта" (Стриминг) |
-| :--- | :---: | :---: |
-| 🛑 **Tar.gz** | 38.0 секунд | ~30 минут (Требует полного скачивания) |
-| 🛑 **ZIP** | 13.4 секунд | Невозможно (Скачивание целиком) |
-| 🏆 **NRA** | **3.3 секунды** (в 11.5x быстрее) | **10-40 секунд** (Скачивание и разбор манифеста) |
-
-NRA выжимает 100% из всех ядер вашего процессора (благодаря Rust Rayon) и склеивает файлы в 4-мегабайтные Solid-блоки, обеспечивая мгновенный случайный доступ O(1).
-
-<div align="center">
-  <img src="docs/assets/archiver_benchmark_ru.png" alt="Archiver Benchmark" width="800"/>
 </div>
 
 ---
 
-## 🏆 Конкурентный Радар: NRA против Всех
-
-NRA v2.5.2 — **единственный** формат, который набирает максимум по **всем** техническим параметрам: Cloud Streaming, Random Access, PyTorch Integration, Шифрование, Дедупликация и Отказоустойчивость.
-
-<div align="center">
-  <img src="docs/assets/radar_ru.png" alt="Competitive Radar" width="700"/>
-</div>
-
-> **Подробнее:** [Полный Технический Whitepaper](docs/nra_whitepaper_ru.md) с 8 графиками бенчмарков.
-
----
-
-## 📊 Бенчмарки облачного стриминга (v2.6.0)
-
-Мы оценили производительность NRA на удаленном облачном архиве, размещенном на Hugging Face, с использованием клиента на macOS. Все приведенные ниже данные верифицированы в официальном отчете о бенчмарке: [NRA_Benchmark_v2_2026_06_18_v2.6.0.md](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md).
-
-### 1. Сравнение размеров архивов (Сжатие)
-Встроенная дедупликация (CDC) и сжатие Zstd значительно уменьшают объем датасета.
-* MNIST: **17.32 MB** против TAR **117.20 MB** (сжатие до 0.148x)
-* CIFAR-10: **113.18 MB** против TAR **194.41 MB** (сжатие до 0.582x)
-* Speech Commands: **44.49 MB** против TAR **148.38 MB** (сжатие до 0.300x)
-* Imagenette: **505.78 MB** против TAR **514.50 MB** (сжатие до 0.983x)
-* Смешанный датасет (Mixed): **43.47 MB** против TAR **135.36 MB** (сжатие до 0.321x)
-*(Источник: [Сравнение размеров](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L9-L16))*
-
-### 2. Чистая производительность I/O (Imagenette, Эпоха 1 против Эпохи 2)
-Сравнение пропускной способности загрузки батчей (FPS) между «холодной» фазой (сетевой стриминг) и «горячей» фазой (кэш в RAM).
-* **WebDataset HTTP**: Холодная: **52.9 ± 22.8 FPS** | Горячая: **51.0 ± 44.7 FPS**
-* **NRA Base (без префетча)**: Холодная: **41.5 ± 6.7 FPS** | Горячая: **16605.5 ± 2400.9 FPS** (ускорение в 325.6x на горячую)
-* **NRA + Markov (prefetch=16)**: Холодная: **48.7 ± 9.0 FPS** (спекулятивный префетч дает **+17.3%** ускорения на холодную) | Горячая: **21474.3 ± 1249.7 FPS**
-* **NRA Full Stack**: Холодная: **51.0 ± 23.2 FPS** | Горячая: **16406.4 ± 703.9 FPS**
-*(Источник: [Таблица производительности I/O](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L20-L28))*
-
-### 3. Потребление сетевого трафика (Imagenette)
-Суммарный объем переданных данных по сети за одну эпоху обучения.
-* **WebDataset HTTP**: Холодная: **600.3 MB** | Горячая: **618.8 MB** (каждую эпоху заново скачивает tar-архив целиком)
-* **NRA Base (без префетча)**: Холодная: **737.2 MB** | Горячая: **0.2 MB** (локальный кэш блоков экономит 99.9% трафика)
-* **NRA + Markov (prefetch=16)**: Холодная: **1026.3 MB** (оверхед на избыточный префетч) | Горячая: **2.5 MB**
-* **NRA Full Stack**: Холодная: **1004.0 MB** | Горячая: **3.5 MB**
-*(Источник: [Таблица потребления трафика](file:///Users/stanislav/Desktop/NRA_Benchmark_v2_2026_06_18_v2.6.0.md#L385-L393))*
+> [!IMPORTANT]
+> ### Официальное объявление — прекращение активной поддержки формата (декабрь 2026)
+>
+> **Активная продуктовая разработка и поддержка формата `.nra` официально завершены (`EOL / Archived Research Prototype`).**
+>
+> **Почему поддержка формата прекращена:**
+> 1. **Стремительная эволюция AI-инфраструктуры данных:** задачи, которые NRA решал как экспериментальный однофайловый контейнер, к концу 2026 года полностью и нативно закрыты зрелыми индустриальными стандартами — прежде всего **Lance v2 (Blob v2)** в Hugging Face Hub (`hf://`), **Hugging Face Xet + Parquet CDC**, **Lightning LitData** (`FernetEncryption`), **WebDataset + `wids`**, **MosaicML Streaming (`.mds`)**, **ArrayRecord + Grain**, а также **Vortex / Icechunk**.
+> 2. **Эмпирически вскрытые ограничения solid-архивов:** реальные тесты облачного стриминга по HTTP Range с Hugging Face Hub и локальные бенчмарки на **NVIDIA RTX 5090 (Blackwell)** выявили фундаментальные архитектурные компромиссы solid-блоков (`256 KiB`–`8 MiB`) при случайном доступе и глобальном перемешивании (`shuffle`) — **кратный перерасход сетевого трафика (over-fetch)**, **вытеснение кэша блоков (cache thrashing)**, **долгий холодный старт монолитного манифеста** и **проигрыш по FPS** потоковым TAR и колоночным форматам на быстрых NVMe.
+>
+> **Назначение репозитория:** проект сохранён как открытый **инженерный R&D Case Study и системный постмортем**, фиксирующий защищённое Rust/PyO3-ядро (`2.7.0` source snapshot), результаты аудита безопасности и честные отрицательные результаты тестов, а также как воспроизводимая база (`bench/harvest`) для отложенного академического исследования в **Университете ИТМО**.
+>
+> **⚠️ Предупреждение о пакете на PyPI (`pip install nra`):** опубликованная на PyPI версия **`1.0.2`** (апрель 2026) — это **архивный неподдерживаемый ранний прототип**, не содержащий исправлений безопасности сентября–октября 2026 года (`2.7.0`). **Не используйте** `nra==1.0.2` в продакшене и на недоверенных данных; актуальные инструменты перечислены в разделе [Рекомендуемые промышленные альтернативы (2026+)](#-рекомендуемые-промышленные-альтернативы-2026).
 
 ---
 
-## 🚀 Попробуй Прямо Сейчас: Обучение без Скачивания
+## 📖 Краткое резюме проекта
 
-<div align="center">
-  <img src="docs/assets/demo_train_ru.gif" alt="PyTorch Training from Cloud" width="800"/>
-</div>
+Проект **Neural Ready Archive (NRA)** создавался как системный эксперимент на Rust + PyO3 вокруг исследовательской гипотезы:
 
-### Вариант 1: Используй наш готовый NRA-датасет на Hugging Face
+> *Может ли единый бинарный архив, объединяющий контентно-зависимую дедупликацию (FastCDC), сжатие solid-блоков Zstd/LZ4 (`256 KiB`–`8 MiB`), поблочное аутентифицированное шифрование AES-256-GCM и in-memory индекс манифеста, обеспечить эффективное обучение моделей в PyTorch напрямую из облака по HTTP Range без предварительной распаковки датасета на диск?*
 
-Мы разместили предобработанный CIFAR-10 в формате `.nra` на Hugging Face. **Обучи модель прямо сейчас с помощью On-Demand Cloud Streaming:**
+В течение 2026 года проект прошёл путь от раннего прототипа (`v1.0.2`) до модульного Rust-воркспейса (`2.7.0` source snapshot), полного **аудита безопасности и корректности на 177 пунктов** ([`docs/NRA_AUDIT_PLAN_2026-09-30.md`](docs/NRA_AUDIT_PLAN_2026-09-30.md)), серии облачных тестов на Hugging Face Hub и стендовых замеров на **NVIDIA RTX 5090**.
+
+Итоговый инженерный вывод однозначен:
+- **Что сработало хорошо:** многопоточная упаковка на Rayon, сжатие FastCDC + Zstd на избыточных данных, тексте и коротком аудио (`0.15×–0.58×` от размера несжатого TAR), строгая криптографическая аутентификация блоков (`AES-256-GCM` с AAD), защищённый fail-closed парсер с жёсткими лимитами памяти и повторные эпохи из тёплого RAM-кэша на небольших датасетах.
+- **Где архитектурная гипотеза не оправдалась:** при облачном глобальном `shuffle` и многопроцессном DDP, когда датасет не помещается целиком в кэш блоков, solid-блоки (`256 KiB`–`8 MiB`) вызывают сильную **байтовую амплификацию (`1.5×–12×` лишнего сетевого трафика)**, а скачивание и разбор монолитного манифеста дают **`30–357 с` задержки холодного старта**. На локальном NVMe с RTX 5090 накладные расходы декомпрессии и копирования буферов привели к отставанию от `WebDataset`, `TFRecord` и `Apache Arrow`.
+
+Поскольку разработка новой мажорной версии `v3` означала бы дублирование уже зрелых стандартов **Lance v2** и **HF Xet**, в декабре 2026 года поддержка формата как продукта была осознанно завершена.
+
+---
+
+## 🏗️ Что было реализовано (финальный срез исходников `2.7.0`)
+
+### Архитектура Rust / Python воркспейса
+
+| Компонент | Путь | Назначение |
+| :--- | :--- | :--- |
+| **`nra-core`** | [`nra-core/`](nra-core) | Бинарный формат v3 (`HEADER_SIZE = 32`), дедупликация FastCDC (`dedup.rs`), кодеки Zstd/LZ4 (`codec.rs`), криптография AES-256-GCM (`crypto.rs`), in-memory индекс манифеста (`manifest.rs`), синхронный и асинхронный HTTP Range ридеры (`beta_reader.rs`, `async_reader.rs`), детерминированный сэмплер SplitMix64 (`sampler.rs`), лимиты парсера (`limits.rs`) |
+| **`nra-cli`** | [`nra-cli/`](nra-cli) | Консольная утилита упаковки, распаковки, конвертации TAR/ZIP, инспекции и канонической поблочной/почанковой проверки целостности (`verify-beta`) |
+| **`nra-python`** | [`nra-python/`](nra-python) | Нативное PyO3-расширение (`nra.BetaArchive`, `nra.CloudArchive`) + адаптеры `nra_datasets` для PyTorch `Map`/`Iterable`/DDP (0 обязательных зависимостей колеса; опциональные extras `torch`, `hf`, `numpy`, `jax`, `tf`) |
+| **`nra-registry` / `server`** | [`nra-registry/`](nra-registry), [`nra-registry-server/`](nra-registry-server) | Экспериментальные HTTP Range клиенты и сервис приёма архивов с ограничениями размера |
+| **`nra-tensor`** | [`nra-tensor/`](nra-tensor) | Экспериментальные утилиты для работы с SafeTensors и срезами тензоров |
+| **`bench/harvest`** | [`bench/harvest/`](bench/harvest) | Воспроизводимый генератор фикстур и фреймворк замеров со строгой JSON-схемой (`schema_version = 1`, `local-fixture-v1`) |
+
+### Три независимые оси версионирования
+
+Продуктовый SemVer, бинарный заголовок файла и формат манифеста версионируются независимо ([`docs/NRA_ADR_PHASE1_2026-09-21.md`](docs/NRA_ADR_PHASE1_2026-09-21.md)):
+
+| Ось | Значение в исходниках `2.7.0` | Статус |
+| :--- | :--- | :--- |
+| **Product SemVer** | `Cargo.toml` и `nra.__version__ = "2.7.0"` | Финальный срез только в исходниках (git-тег `v2.7.0` не создавался; на PyPI остаётся legacy `1.0.2`) |
+| **Бинарный заголовок** | `MAGIC_BYTES = b"NRA\0"`, `FORMAT_VERSION = 3`, `HEADER_SIZE = 32` байта | Заморожен |
+| **Magic манифеста** | 4 байта после заголовка (`NRA\x01` … `NRA\x06`; `{` для legacy JSON v1) | In-memory хэш-таблица + бинарный поиск *(в ранних доках v1 ошибочно назывался B+ Tree)* |
+
+### Усиление безопасности и корректности (аудит сентября–октября 2026)
+
+Перед консервацией проекта был проведён полный аудит кода и документации на 177 замечаний ([`docs/NRA_AUDIT_PLAN_2026-09-30.md`](docs/NRA_AUDIT_PLAN_2026-09-30.md)) с закрытием критичных дефектов Phase 0/1 и проверкой регрессионными тестами на macOS arm64:
+
+- **Аутентифицированное поблочное шифрование (`crypto_version = 1`, флаг `0x200`):** запись AES-256-GCM использует 96-битные CSPRNG nonce и привязывает дополнительные аутентифицируемые данные (`AAD = "NRA1" || archive_uuid || block_offset_le_u64`), исключая подмену блоков между архивами и смещениями.
+- **Защита от Zip-Slip и fail-closed семантика (`P0-01`, `P0-07`, `P0-09`, `QA-B2`):** распаковка проверяет все пути через `safe_relative_path` (блокируя `..`, абсолютные пути и префиксы дисков); обычное чтение возвращает строгий `Err` при повреждении данных; упаковщик аварийно завершает работу при нечитаемых файлах, циклах симлинков и переполнении `u32`.
+- **Защита от OOM и бомб декомпрессии (`limits.rs`, `P0-05`, `P0-06`):** введены жёсткие лимиты аллокаций (`64 MiB` манифест, `32 MiB` сжатый блок, `64 MiB` распакованный блок, `4 GiB` файл, `4096 B` путь).
+- **Каноническая верификация (`QA-B1`, `QA-B4`) и DDP (`P1-16`):** `nra-cli verify-beta` сверяет канонический встроенный манифест и почанковые хэши BLAKE3; устранены `ZeroDivisionError` в DDP-сэмплере и паники на границе FFI; POSIX SHM-кэш сделан строго opt-in (`NRA_SHM_CACHE=1`, права `0o600`).
+
+---
+
+## 🔬 Системный постмортем: эмпирические данные и причины закрытия формата
+
+Все приведённые ниже цифры верифицированы в отчётах и логах репозитория ([`docs/NRA_TESTING_AND_BENCHMARKS.md`](docs/NRA_TESTING_AND_BENCHMARKS.md), [`docs/ПЛАН_v2x.md`](docs/ПЛАН_v2x.md), [`docs/NRA_BENCHMARK_REPORTS_COMBINED.md`](docs/NRA_BENCHMARK_REPORTS_COMBINED.md)).
+
+### 1. Сжатие хранения (FastCDC + Zstd Solid против несжатого TAR)
+
+Объединение мелких файлов в Zstd solid-блоки с FastCDC эффективно сжимает избыточные датасеты, текст и короткое аудио, но почти не даёт выигрыша на уже сжатых крупных JPEG:
+
+| Датасет | Несжатый TAR | Архив NRA | Коэффициент (`NRA / TAR`) | Инженерный вывод |
+| :--- | :---: | :---: | :---: | :--- |
+| **MNIST** | 117.20 МБ | **17.32 МБ** | `0.148×` | Высокая избыточность мелких однотипных изображений |
+| **Speech Commands** | 148.38 МБ | **44.49 МБ** | `0.300×` | Высокая эффективность solid-блоков на коротких аудиофайлах |
+| **Heterogeneous Mixed** | 135.36 МБ | **43.47 МБ** | `0.321×` | Мультимодальный пул (TXT + WAV + JPEG) выигрывает от общих словарей блока |
+| **CIFAR-10** | 194.41 МБ | **113.18 МБ** | `0.582×` | Устранение 512-байтового выравнивания TAR на 60 000 мелких файлов |
+| **Imagenette** | 514.50 МБ | **505.78 МБ** | `0.983×` | Сжатые JPEG почти не сжимаются повторно (`< 2%` экономии) |
+
+### 2. Облачный стриминг по HTTP Range: перерасход трафика, cache thrashing и холодный старт
+
+При чтении архивов с Hugging Face Hub по HTTP Range в реальных эпохах обучения PyTorch гранулярность solid-блоков вступила в прямое противоречие со случайным порядком чтения (`shuffle`):
+
+| Сценарий и версия | Размер архива | Холодный трафик NRA (Эпоха 1) | Трафик WebDataset (база) | Ключевой выявленный эффект |
+| :--- | :---: | :---: | :---: | :--- |
+| **CIFAR-10 (global shuffle)** | 113.2 МБ | **623.5 МБ** | **106.3 МБ** | **`~5.9×` перерасход трафика** относительно WebDataset при глобальном перемешивании |
+| **Imagenette (`v2.5.1`, до фикса)** | ~530 МБ | **~6 500 МБ** *(прервано через 40 мин)* | ~600 МБ | **`~12×` cache thrashing:** кэш блоков `64 × 4 МБ ≈ 256 МБ` непрерывно вытеснял блоки до чтения соседних сэмплов |
+| **Imagenette (`v2.6.0` Base, после фикса)** | 505.8 МБ | **737.2 МБ** *(Горячая Эп.2: 0.2 МБ)* | **600.3 МБ** *(Эп.2: 618.8 МБ)* | Даже после дедупликации префетча холодная эпоха качала **`1.46×`** объёма архива (`52.9 FPS` WebDataset против `41.5 FPS` NRA Base) |
+| **Imagenette (`v2.6.0` Markov / Full Stack)** | 505.8 МБ | **1 026.3 МБ / 1 004.0 МБ** | **600.3 МБ** | Спекулятивный префетч Маркова увеличил холодный трафик до **`~2.0×`**; режим Full Stack оказался **в `2–2.7×` медленнее** обычного NRA Base на 5 из 6 датасетов в тёплых эпохах |
+| **Speech Commands (`v2.6.0`, после фикса)** | 44.5 МБ | **335.8 МБ** | ~148 МБ | **`7.5×` байтовая амплификация** относительно размера самого `.nra` архива на холодной эпохе |
+
+- **Задержка холодного старта манифеста:** скачивание и парсинг монолитного заголовочного манифеста по HTTP занимали **`30–150 с` (до `357 с` на Imagenette)** до выдачи первого батча против **`2–3 с`** у потокового `WebDataset`.
+
+### 3. Локальные бенчмарки на NVMe + NVIDIA RTX 5090 (Blackwell, Clore.ai)
+
+Замеры пропускной способности на выделенном GPU-узле (**NVIDIA RTX 5090**, `batch_size=32`, `num_workers=4` — [`docs/NRA_BENCHMARK_REPORTS_COMBINED.md`](docs/NRA_BENCHMARK_REPORTS_COMBINED.md#L40-L107)):
+
+| Тестовый корпус | WebDataset (TAR) | TFRecord | Apache Arrow (Feather) | Raw Files | NRA (лучший режим) | Результат |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Wikiart (`~1.3 ГБ`, 2 000 JPEG)** | **285.62 FPS** *(TTFB 0.39 с)* | 174.25 FPS *(0.69 с)* | 168.57 FPS *(0.65 с)* | 166.92 FPS *(0.81 с)* | **135.40 FPS** *(TTFB 0.96 с)* | NRA уступил WebDataset **в `2.1×`** и отстал от всех базовых форматов |
+| **Mixed (`1000 JPEG + 1000 TXT + 1000 FLAC`)** | 436.00 Cold / 474.26 Warm FPS *(0.28 с)* | **481.17 FPS** *(TTFB 0.28 с)* | 464.56 FPS *(0.27 с)* | 431.73 FPS *(0.52 с)* | **386.40 Cold / 376.15 Warm FPS** *(TTFB 0.63 с)* | NRA уступил TFRecord, Arrow, WebDataset и сырым файлам как по FPS, так и по TTFB |
+
+*(Примечание: NRA опередил конкурентов только на изолированном срезе чистого текста Wikipedia — `1123.82 FPS` против `1079.74 FPS` у TFRecord и `945.92 FPS` у Arrow — за счёт Zstd-словарей на повторяющемся тексте, а в сквозном обучении ResNet-18 SGD форматы сравнялись на уровне `0.27 steps/s`, где узким местом выступал расчёт градиентов на GPU.)*
+
+### 4. Архитектурные первопричины в коде `2.7.0`
+
+Инженерный аудит локализовал пять системных причин в текущей архитектуре:
+
+1. **Гранулярность solid-блоков (`256 KiB`–`8 MiB`) против случайного чтения:** упаковка десятков файлов в крупный сжатый блок повышает степень сжатия, но чтение одного случайного сэмпла по HTTP Range требует скачивания и распаковки всего блока целиком (`bytes_fetched ≫ useful_bytes`).
+2. **Файловое шардирование вместо блочного (`nra-core/src/sampler.rs:167,189`):** `DeterministicSampler` делит выборку между воркерами через `skip(rank).step_by(world_size)` по индексам **файлов**, а не **solid-блоков**. В результате каждый DDP-воркер скачивает одни и те же блоки, кратно умножая сетевой трафик.
+3. **Неограниченный префетч эпохи поверх фиксированного FIFO-кэша (`nra-python/src/lib.rs:611`, `nra-core/src/async_reader.rs:41,284-290`):** планирование префетча на всю эпоху вперёд (`next_block_offsets(&refs, refs.len())`) без обратной связи от читателя в кольцо из 64 блоков (`order.remove(0)`) вытесняет блоки из кэша раньше, чем `DataLoader` успевает их прочитать.
+4. **Незашифрованный и неаутентифицированный манифест:** несмотря на AES-256-GCM с AAD для блоков данных, сам манифест хранится в открытом виде и раскрывает имена файлов, размеры и неключевые хэши BLAKE3, что не позволяет использовать формат в модели недоверенного облачного хранилища без перепроектирования контейнера.
+5. **Операционные ограничения рантайма и заглушки аппаратных фич:** `NRACloudDataset` при `num_workers > 0` сталкивался с блокировками сокетов и CPython GIL/fork; параллельные HTTP Range запросы вызывали `HTTP 429` со стороны CDN/Cloudflare; флаги `cuda` и `gds` в `nra-core/Cargo.toml` остались CPU-заглушками на Rayon, а экспериментальный модуль `ebpf` не собирался.
+
+---
+
+## 🧭 Рекомендуемые промышленные альтернативы (2026+)
+
+Для новых и существующих ML-пайплайнов **не используйте `.nra`**. В зависимости от задачи выбирайте проверенные индустриальные стандарты конца 2026 года:
+
+| Задача / сценарий | Рекомендуемый стандарт (2026+) | Почему это правильный выбор |
+| :--- | :--- | :--- |
+| **Мультимодальные датасеты, облачный random access, глобальный shuffle и медиа-блобы** | **[Lance v2 (Blob v2)](https://github.com/lancedb/lance)** | Ядро на Rust/Arrow, нативная поддержка `hf://` на Hugging Face Hub, O(1) доступ и ленивые дескрипторы к видео/аудио/изображениям без over-fetch solid-блоков, ACID-версионирование, интеграция с PyTorch / Ray / DuckDB / LeRobot |
+| **Контентная CDC-дедупликация датасетов и весов моделей** | **[Hugging Face Xet](https://huggingface.co/docs/hub/xet) + [Parquet CDC](https://arrow.apache.org/)** | Нативный GearHash CDC + LZ4F Xorbs прямо в инфраструктуре HF Hub и `use_content_defined_chunking=True` в PyArrow без кастомных архивных обёрток |
+| **Шифрованный облачный стриминг для PyTorch DDP** | **[Lightning LitData](https://github.com/Lightning-AI/litdata)** (`FernetEncryption`) | Промышленный стриминг из S3/GCS/Azure/R2 со встроенным шифрованием чанков/сэмплов, корректным шардированием воркеров и точным mid-epoch резюмированием |
+| **Последовательный облачный стриминг и индексированный TAR** | **[WebDataset + `wids`](https://github.com/webdataset/webdataset)**, **[MosaicML Streaming (`.mds`)](https://github.com/mosaicml/streaming)**, **[ArrayRecord + Grain](https://github.com/google/grain)** | Минимальный холодный старт (`2–3 с`), отсутствие лишнего трафика при оконном перемешивании шардов и детерминированное распределённое обучение |
+| **Новые колоночные форматы и многомерные облачные тензоры** | **[Vortex](https://github.com/spiraldb/vortex)** (LF AI & Data), **[Icechunk](https://icechunk.io/) + Zarr v3**, **Seekable Zstd** | Сжатые колоночные представления нового поколения, транзакционные облачные тензоры и Zstd-потоки с таблицей фреймов для произвольного чтения |
+
+---
+
+## 🧪 Локальная сборка и проверка из исходников (`2.7.0` Snapshot)
+
+> **Важно:** не запускайте Cargo с флагом `--all-features` (экспериментальная фича `ebpf` заморожена как стаб). Не используйте `pip install nra` (`1.0.2`) для проверки кода `2.7.0`.
+
+### 1. Rust-ядро, CLI и регрессионные тесты безопасности
 
 ```bash
-pip install nra torch torchvision Pillow
+# Проверка форматирования и линтера (исключая cdylib-крейт nra-python)
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude nra-python --all-targets -- -D warnings
+
+# Запуск unit-, интеграционных и Phase 0 security-тестов (zip-slip, AAD crypto, лимиты парсера, verify-beta)
+cargo test --workspace --exclude nra-python --all-targets
+
+# Запуск CLI напрямую из исходников
+cargo run --release -p nra-cli -- --help
 ```
 
-```python
-import io, torch
-from PIL import Image
-from torchvision import transforms
-from nra_datasets.pytorch import NRAMapDataset
-from torch.utils.data import DataLoader
-
-def transform_fn(raw_bytes):
-    img = Image.open(io.BytesIO(raw_bytes)).convert('RGB')
-    return transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-    ])(img)
-
-# Датасет 5 ГБ, 101,000 изображений — стриминг прямо из Hugging Face
-dataset = NRAMapDataset(
-    "https://huggingface.co/datasets/zevatov/nra-benchmarks/resolve/main/food-101.nra",
-    transform=transform_fn,
-    filter_ext=".jpg",
-)
-loader = DataLoader(dataset, batch_size=32, num_workers=4, shuffle=True)
-
-for batch in loader:
-    pass
-```
-```
-
-> 🤗 **Все бенчмарк-датасеты на Hugging Face:** [**zevatov/nra-benchmarks**](https://huggingface.co/datasets/zevatov/nra-benchmarks) — Food-101, Wikitext, Pokemon, Minds14, GPT-2, Synthetic
-
-### Вариант 2: Конвертируй ЛЮБОЙ существующий датасет на лету
-
-<div align="center">
-  <img src="docs/assets/demo_convert_ru.gif" alt="Convert tar.gz to NRA" width="800"/>
-</div>
-
-У вас уже есть `tar.gz` или `zip` на Hugging Face (или S3)? NRA может **конвертировать его в прямом эфире** и стримить результат — всё равно быстрее, чем скачивать оригинал:
+### 2. Локальная сборка Python-колеса (`nra` + `nra_datasets`)
 
 ```bash
-# Конвертация tar.gz → NRA за 1-3 секунды (Zero-Disk I/O, чисто в RAM)
-nra-cli convert --input dataset.tar.gz --output dataset.nra
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -U pip maturin pytest
 
-# Затем стрим прямо из облака
-python examples/stream_from_cloud.py --url https://your-server.com/dataset.nra
+# Сборка и установка локального колеса 2.7.0
+maturin build --release -m nra-python/Cargo.toml
+python3 -m pip install nra-python/target/wheels/*.whl --force-reinstall
+
+# Запуск Python-тестов (опционально: pip install torch numpy)
+python3 -m pytest -q nra-python/tests
 ```
 
-<div align="center">
-  <img src="docs/assets/end_to_end_migration_ru.png" alt="Cold Start: Распаковка на диск vs NRA Zero-Disk" width="800"/>
-</div>
+### 3. Воспроизводимый фреймворк замеров (`bench/harvest`)
 
-> Конвертация `Tar.gz → NRA` занимает **0.71 секунды** против **8.35 секунд** распаковки на SSD. Это **в 11 раз быстрее**, и вы ни разу не касаетесь файловой системы.
-
----
-
-## 🏗️ Как работает Облачная Архитектура (Zero-Disk I/O)
-
-```mermaid
-sequenceDiagram
-    participant PT as PyTorch (Python)
-    participant Core as NRA Core (Rust)
-    participant S3 as HuggingFace / S3
-    
-    PT->>Core: Дай файл "image_99.png"
-    Note over Core: B+ Tree поиск по манифесту (O(1))
-    Core->>S3: HTTP GET (Range: bytes=4000-8000)
-    S3-->>Core: Возвращает сжатый 4MB Solid-блок
-    Note over Core: Zstd Декомпрессия в ОЗУ
-    Core-->>PT: Возвращает байты (Zero-Disk I/O)
-    Note over PT: GPU сразу получает тензор
+```bash
+python3 -m pytest -q bench/harvest/tests
 ```
 
 ---
 
-## 👔 Полный переход на формат (Плюсы и Минусы)
+## 🎓 Будущий академический трек (Университет ИТМО — отложенный Stage 2)
 
-Зачем переводить вашу компанию на NRA?
+Продуктовая разработка `.nra` закрыта окончательно, однако кодовая база и воспроизводимый фреймворк [`bench/harvest/`](bench/harvest) сохранены как экспериментальный стенд для запланированной научно-исследовательской работы (НИР / курсовая / ВКР) в **Университете ИТМО**:
 
-### ✅ Плюсы (Почему это выгодно бизнесу)
-- **Нулевой простой GPU:** Видеокарты за $30,000 больше не ждут жесткий диск. Данные скармливаются напрямую в память со скоростью процессора.
-- **Экономия на S3 Storage:** Благодаря встроенной дедупликации (CDC), форки ваших LLM-моделей и бекапы будут занимать на 80% меньше места.
-- **Мгновенная конвертация:** Перегонка старых архивов (`ZIP -> NRA` или `Tar.gz -> NRA`) происходит "на лету" в кэше процессора за 1-3 секунды.
-- **Безопасность:** Встроенное AES-256-GCM шифрование энтерпрайз-уровня.
+> *«Анализ архитектурных компромиссов solid-архивов при облачном случайном доступе в задачах обучения ML-моделей: эффекты over-fetch и cache thrashing в сравнении с Lance v2, WebDataset и Hugging Face Xet»*
 
-### ❌ Минусы (Честно)
-- **Отсутствие нативной ОС интеграции:** Вы не сможете открыть `.nra` двойным кликом на компьютере бухгалтера (пока что).
-- **Разовая конвертация:** Тяжелые `7z` и `RAR` архивы придется один раз распаковать на диск, чтобы упаковать в NRA (из-за проприетарных алгоритмов). Но вы делаете это один раз в жизни!
+Программа отложенного исследования (подробно зафиксирована в [`docs/NRA_ROADMAP_2026-12-04.md`](docs/NRA_ROADMAP_2026-12-04.md#3-stage-2--future-academic-research-track-itmo-нир--курсовая--вкр)) включает:
+1. Количественную оценку компромисса между размером solid-блока (`256 KiB`–`8 MiB`), степенью сжатия и коэффициентом байтовой амплификации HTTP Range (`bytes_fetched / useful_bytes`) в режимах sequential, block-window и global shuffle.
+2. Изолированное ablation-сравнение файлового и блочного шардирования воркеров (`sampler.rs`), а также ограниченного скользящего LRU-префетча против неограниченного FIFO (`async_reader.rs`).
+3. Сравнительное моделирование задержки холодного старта (TTFB) и стоимости облачного egress-трафика против **Lance v2**, **WebDataset/`wids`** и **Lightning LitData**.
 
 ---
 
-## 🛠️ Экосистема NRA
+## 📚 Документация репозитория и архив аудита
 
-Мы создали полный набор инструментов для интеграции:
+- **Каноническая дорожная карта закрытия и НИР ИТМО:** [`docs/NRA_ROADMAP_2026-12-04.md`](docs/NRA_ROADMAP_2026-12-04.md)
+- **Инженерный handoff закрытия Stage 1:** [`docs/NRA_HANDOFF_NEXT_2026-12-04.md`](docs/NRA_HANDOFF_NEXT_2026-12-04.md)
+- **Политика безопасности и известные ограничения:** [`SECURITY.md`](SECURITY.md)
+- **Журнал изменений (финальный срез `2.7.0`):** [`CHANGELOG.md`](CHANGELOG.md)
+- **План и отчёт аудита на 177 пунктов (сентябрь 2026):** [`docs/NRA_AUDIT_PLAN_2026-09-30.md`](docs/NRA_AUDIT_PLAN_2026-09-30.md)
+- **Архитектурные решения (ADR Phase 0–2):** [`docs/NRA_ADR_PHASE0_2026-09-21.md`](docs/NRA_ADR_PHASE0_2026-09-21.md) · [`docs/NRA_ADR_PHASE1_2026-09-21.md`](docs/NRA_ADR_PHASE1_2026-09-21.md) · [`docs/NRA_ADR_PHASE2_2026-09-24.md`](docs/NRA_ADR_PHASE2_2026-09-24.md)
+- **Исторические отчёты бенчмарков (audit trail):** [`docs/NRA_TESTING_AND_BENCHMARKS.md`](docs/NRA_TESTING_AND_BENCHMARKS.md) · [`docs/NRA_BENCHMARK_REPORTS_COMBINED.md`](docs/NRA_BENCHMARK_REPORTS_COMBINED.md) · [`docs/ПЛАН_v2x.md`](docs/ПЛАН_v2x.md)
 
-1. **Python SDK ([`pip install nra`](https://pypi.org/project/nra/)):** Интеграция в PyTorch и TensorFlow.
-2. **NRA CLI (`cargo install nra-cli`):** Консольная утилита для серверов. Упаковка, распаковка, стриминг, **верификация** (`verify-beta`) и push на реестр.
-3. **NRA GUI:** Элегантное настольное приложение (Windows/Mac/Linux) для визуального управления архивами. *(Сейчас в разработке: [zevatov/nra-manager-pro](https://github.com/zevatov/nra-manager-pro))*
-4. **FUSE Mount:** Монтируйте `.nra` архивы как обычные виртуальные флешки прямо в файловую систему (`nra-cli mount`).
-5. **🤗 Hugging Face Бенчмарки:** [zevatov/nra-benchmarks](https://huggingface.co/datasets/zevatov/nra-benchmarks) — готовые NRA-датасеты (Food-101, Wikitext, Pokemon, Minds14, GPT-2) для мгновенного облачного обучения.
+## 📄 Лицензия
 
----
-
-## 🗺️ Дорожная карта (Roadmap)
-
-| Milestone | Статус | Описание |
-|-----------|--------|-------------|
-| **v2.0.0** Base | ✅ Выпущено | Сжатие Solid-block Zstd, B+ Tree / Flat Binary манифест, CDC дедупликация, шифрование AES-256-GCM |
-| **v2.0.1** Stabilization | ✅ Выпущено | Python SDK (CloudArchive, PyTorch DataLoader), CLI, дельта-обновления |
-| **v2.1.0** Hilbert Sort + Markov | ✅ Выпущено | Упорядочивание файлов по кривой Гильберта, спекулятивный префетч на цепях Маркова, кольцевой буфер SHM |
-| **v2.2.0** io_uring SQPOLL | ✅ Выпущено | Поддержка Linux io_uring в режиме SQPOLL, зарегистрированные буферы и файлы |
-| **v2.3.0** Hot Cache | ✅ Выпущено | Пересборка горячего кэша на SSD (Zstd → raw), прогрессивная загрузка |
-| **v2.5.0** Thread Workers | ✅ Выпущено | Потоковые воркеры на Free-Threaded Python 3.13+ (no-GIL) |
-| **v2.6.0** Trust | ✅ Выпущено | Исправление дедупликации prefetch, аудит методологии бенчмарков, демаркетизация |
-| **v3.0.0** Architecture | 🔮 Planned | Двухуровневая разметка блоков (Block Group + Chunk), семантическая дедупликация |
-
----
-
-## 📚 Глубокая документация проекта
-
-Заинтересовались архитектурой под капотом? Изучите наши детальные отчеты в [Официальном Репозитории (zevatov/NRA)](https://github.com/zevatov/NRA):
-
-- 📄 **[Technical Whitepaper (EN)](docs/nra_whitepaper.md)** — PyTorch throughput charts, Mmap tensor mechanisms, competitive benchmarks.
-- 📄 **[Технический Whitepaper (RU)](docs/nra_whitepaper_ru.md)** — Полная русская версия с детальным анализом.
-- 📊 **[Отчёт по архиваторам](docs/GENERAL_ARCHIVING_REPORT_RU.md)** — Как NRA уничтожает ZIP, 7z и RAR в повседневных задачах и бэкапах серверов.
-- 🛠 **[Developer Guide](docs/NRA_DEVELOPER_GUIDE_RU.md)** — Для контрибьюторов: CDC, Solid-блоки, FUSE mount.
-- 🤗 **[HuggingFace: Food-101 Card](docs/HF_README_FOOD101.md)** — Dataset card для Food-101 NRA бенчмарка.
-- 🤗 **[HuggingFace: CIFAR-10 Card](docs/HF_README_CIFAR10.md)** — Dataset card для CIFAR-10 NRA демо.
-
-## Лицензия
-Ядро `nra-core`, `nra-cli` и `nra-python` распространяются под лицензией **MIT**.
+Код распространяется под лицензией [MIT License](LICENSE) по принципу **«как есть» (`as-is`)**, без гарантий и без активной поддержки.
