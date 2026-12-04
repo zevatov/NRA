@@ -152,7 +152,7 @@
 ### 1. Rust-ядро, CLI и регрессионные тесты безопасности
 
 ```bash
-# Проверка форматирования и линтера (исключая cdylib-крейт nra-python)
+# Проверка форматирования и линтера (исключая cdylib-крейт nra-python; на Linux без CUDA/nvcc добавьте --exclude nra-tensor)
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude nra-python --all-targets -- -D warnings
 

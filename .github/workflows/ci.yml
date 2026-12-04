@@ -37,10 +37,11 @@ jobs:
       run: cargo fmt --all -- --check
 
     - name: Lint (Clippy)
-      run: cargo clippy --workspace --exclude nra-python --all-targets -- -D warnings
+      # nra-tensor pulls Linux-only kvik-rs -> cudarc which requires CUDA nvcc (unavailable on ubuntu-latest)
+      run: cargo clippy --workspace --exclude nra-python --exclude nra-tensor --all-targets -- -D warnings
 
     - name: Run tests
-      run: cargo test --workspace --exclude nra-python --all-targets
+      run: cargo test --workspace --exclude nra-python --exclude nra-tensor --all-targets
 
     - name: Build CLI (Release)
       run: cargo build --release -p nra-cli

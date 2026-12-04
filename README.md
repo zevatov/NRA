@@ -152,7 +152,7 @@ If you are building ML training pipelines or dataset storage today, **do not ado
 ### 1. Rust Core, CLI & Security Regression Suite
 
 ```bash
-# Check formatting and lint clean (excluding PyO3 cdylib crate)
+# Check formatting and lint clean (excluding PyO3 cdylib crate; on Linux without CUDA/nvcc also add --exclude nra-tensor)
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude nra-python --all-targets -- -D warnings
 
