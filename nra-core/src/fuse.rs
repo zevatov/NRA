@@ -54,11 +54,11 @@ impl NraFuse {
         let file_ids = reader.file_ids();
         for (next_ino, id) in (2..).zip(file_ids.iter()) {
             let size = reader.file_size(id).unwrap_or(0);
-            
+
             // For V1 of the FUSE adapter, we flatten everything into the root directory.
             // Slashes are replaced with underscores to prevent OS path confusion.
             let safe_name = id.replace("/", "_");
-            
+
             let ino = next_ino;
 
             nodes.insert(
@@ -99,7 +99,11 @@ impl NraFuse {
             mtime: UNIX_EPOCH,
             ctime: UNIX_EPOCH,
             crtime: UNIX_EPOCH,
-            kind: if node.is_dir { FileType::Directory } else { FileType::RegularFile },
+            kind: if node.is_dir {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            },
             perm: if node.is_dir { 0o755 } else { 0o444 },
             nlink: if node.is_dir { 2 } else { 1 },
             uid: self.uid,
@@ -114,13 +118,14 @@ impl NraFuse {
 impl Filesystem for NraFuse {
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let name_str = name.to_string_lossy().to_string();
-        
+
         if let Some(parent_node) = self.nodes.get(&parent)
             && let Some(&child_ino) = parent_node.children.get(&name_str)
-                && let Some(attr) = self.get_attr(child_ino) {
-                    reply.entry(&TTL, &attr, 0);
-                    return;
-                }
+            && let Some(attr) = self.get_attr(child_ino)
+        {
+            reply.entry(&TTL, &attr, 0);
+            return;
+        }
         reply.error(ENOENT);
     }
 
@@ -178,34 +183,36 @@ impl Filesystem for NraFuse {
         reply: ReplyData,
     ) {
         if let Some(node) = self.nodes.get(&ino)
-            && let Some(file_id) = &node.file_id {
-                // Check file cache first to avoid re-decompressing on every 128KB read call
-                let mut cache = self.file_cache.lock().unwrap();
-                if !cache.contains_key(&ino) {
-                    let reader = self.reader.lock().unwrap();
-                    if let Ok(data) = reader.read_file(file_id) {
-                        // Evict oldest entry if cache is full
-                        let mut order = self.file_cache_order.lock().unwrap();
-                        if cache.len() >= MAX_CACHED_FILES
-                            && let Some(oldest) = order.first().copied() {
-                                cache.remove(&oldest);
-                                order.remove(0);
-                            }
-                        order.push(ino);
-                        cache.insert(ino, data);
-                    } else {
-                        reply.error(ENOENT);
-                        return;
+            && let Some(file_id) = &node.file_id
+        {
+            // Check file cache first to avoid re-decompressing on every 128KB read call
+            let mut cache = self.file_cache.lock().unwrap();
+            if !cache.contains_key(&ino) {
+                let reader = self.reader.lock().unwrap();
+                if let Ok(data) = reader.read_file(file_id) {
+                    // Evict oldest entry if cache is full
+                    let mut order = self.file_cache_order.lock().unwrap();
+                    if cache.len() >= MAX_CACHED_FILES
+                        && let Some(oldest) = order.first().copied()
+                    {
+                        cache.remove(&oldest);
+                        order.remove(0);
                     }
-                }
-
-                if let Some(data) = cache.get(&ino) {
-                    let end = std::cmp::min(data.len(), (offset + size as i64) as usize);
-                    let start = std::cmp::min(data.len(), offset as usize);
-                    reply.data(&data[start..end]);
+                    order.push(ino);
+                    cache.insert(ino, data);
+                } else {
+                    reply.error(ENOENT);
                     return;
                 }
             }
+
+            if let Some(data) = cache.get(&ino) {
+                let end = std::cmp::min(data.len(), (offset + size as i64) as usize);
+                let start = std::cmp::min(data.len(), offset as usize);
+                reply.data(&data[start..end]);
+                return;
+            }
+        }
         reply.error(ENOENT);
     }
 }

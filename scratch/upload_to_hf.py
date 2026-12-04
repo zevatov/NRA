@@ -11,7 +11,11 @@ from huggingface_hub import HfApi, create_repo
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "nra-python")))
 import nra
 
-HF_TOKEN = "REDACTED_HF_TOKEN"
+def _hf_token():
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise SystemExit("HF_TOKEN or HUGGING_FACE_HUB_TOKEN must be set")
+    return token
 
 def pil_to_bytes(img):
     buf = io.BytesIO()
@@ -64,13 +68,14 @@ def main():
     
     # 3. Upload to Hugging Face
     print("🔑 Authenticating with Hugging Face...")
-    api = HfApi(token=HF_TOKEN)
+    hf_token = _hf_token()
+    api = HfApi(token=hf_token)
     user_info = api.whoami()
     username = user_info["name"]
     repo_id = f"{username}/nra-mnist-benchmark"
     
     print(f"Creating/getting Hugging Face dataset repository: {repo_id}")
-    create_repo(repo_id=repo_id, repo_type="dataset", token=HF_TOKEN, exist_ok=True)
+    create_repo(repo_id=repo_id, repo_type="dataset", token=hf_token, exist_ok=True)
     
     print(f"📤 Uploading {nra_path} to Hugging Face...")
     api.upload_file(
@@ -78,7 +83,7 @@ def main():
         path_in_repo="mnist_train.nra",
         repo_id=repo_id,
         repo_type="dataset",
-        token=HF_TOKEN
+        token=hf_token
     )
     
     print(f"📤 Uploading {tar_path} to Hugging Face...")
@@ -87,7 +92,7 @@ def main():
         path_in_repo="mnist_train.tar",
         repo_id=repo_id,
         repo_type="dataset",
-        token=HF_TOKEN
+        token=hf_token
     )
     
     print(f"✅ Finished uploading to: https://huggingface.co/datasets/{repo_id}")

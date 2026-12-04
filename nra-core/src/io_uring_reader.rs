@@ -1,9 +1,9 @@
 //! io_uring Async Engine for Linux / UNIX fallback.
 //! Handles high-performance asynchronous random-access reads.
 
+use crate::async_reader::AsyncRandomAccess;
 use std::fs::File;
 use std::io;
-use crate::async_reader::AsyncRandomAccess;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
@@ -11,11 +11,11 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", feature = "sqpoll"))]
-use io_uring::{opcode, types, IoUring};
-#[cfg(all(target_os = "linux", feature = "sqpoll"))]
-use std::sync::Mutex;
+use io_uring::{IoUring, opcode, types};
 #[cfg(all(target_os = "linux", feature = "sqpoll"))]
 use std::collections::HashMap;
+#[cfg(all(target_os = "linux", feature = "sqpoll"))]
+use std::sync::Mutex;
 #[cfg(all(target_os = "linux", feature = "sqpoll"))]
 use std::sync::atomic::AtomicBool;
 
@@ -26,10 +26,10 @@ pub struct IoUringReader {
     inner: Option<Arc<UringCoordinator>>,
     #[cfg(feature = "sqpoll")]
     fallback_rio: Option<rio::Rio>,
-    
+
     #[cfg(not(feature = "sqpoll"))]
     ring: rio::Rio,
-    
+
     file: File,
 }
 
@@ -53,11 +53,14 @@ impl UringCoordinator {
                 Some(c) => c,
                 None => break,
             };
-            
-            if coordinator.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+
+            if coordinator
+                .shutdown
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 break;
             }
-            
+
             let res = {
                 let mut ring = coordinator.ring.lock().unwrap();
                 ring.submit_and_wait(1)
@@ -65,7 +68,7 @@ impl UringCoordinator {
             if res.is_err() {
                 break;
             }
-            
+
             let mut completions = Vec::new();
             {
                 let mut ring = coordinator.ring.lock().unwrap();
@@ -74,7 +77,7 @@ impl UringCoordinator {
                     completions.push((cqe.user_data(), cqe.result()));
                 }
             }
-            
+
             for (user_data, result) in completions {
                 if user_data == u64::MAX {
                     // NOP / Shutdown signal
@@ -90,7 +93,7 @@ impl UringCoordinator {
                     let _ = sender.send(io_res);
                 }
             }
-            
+
             drop(coordinator);
         }
     }
@@ -101,7 +104,9 @@ impl UringCoordinator {
 impl Drop for IoUringReader {
     fn drop(&mut self) {
         if let Some(ref coordinator) = self.inner {
-            coordinator.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+            coordinator
+                .shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let nop_op = opcode::Nop::new();
             let mut ring = coordinator.ring.lock().unwrap();
             unsafe {
@@ -127,23 +132,26 @@ impl IoUringReader {
     }
 
     /// Open with SQPOLL and registered buffers/files.
-    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(path: P, cpu_id: Option<u32>) -> io::Result<Self> {
+    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(
+        path: P,
+        cpu_id: Option<u32>,
+    ) -> io::Result<Self> {
         let file = File::open(path)?;
-        
+
         let mut builder = io_uring::Builder::new();
         builder.setup_sqpoll(2000);
         if let Some(cpu) = cpu_id {
             builder.setup_sqpoll_cpu(cpu);
         }
-        
+
         match builder.build(256) {
             Ok(mut ring) => {
                 let _ = ring.submitter().register_files(&[file.as_raw_fd()]);
-                
+
                 let num_buffers = 8;
                 let buffer_size = 4 * 1024 * 1024; // 4MB
                 let mut buffers = vec![vec![0u8; buffer_size]; num_buffers];
-                
+
                 let iovecs: Vec<libc::iovec> = buffers
                     .iter()
                     .map(|buf| libc::iovec {
@@ -151,7 +159,7 @@ impl IoUringReader {
                         iov_len: buf.len(),
                     })
                     .collect();
-                
+
                 let reg_res = unsafe { ring.submitter().register_buffers(&iovecs) };
                 if reg_res.is_ok() {
                     let coordinator = Arc::new(UringCoordinator {
@@ -162,12 +170,12 @@ impl IoUringReader {
                         buffers,
                         shutdown: AtomicBool::new(false),
                     });
-                    
+
                     let coord_weak = Arc::downgrade(&coordinator);
                     std::thread::spawn(move || {
                         UringCoordinator::run_loop(coord_weak);
                     });
-                    
+
                     return Ok(Self {
                         inner: Some(coordinator),
                         fallback_rio: None,
@@ -177,7 +185,7 @@ impl IoUringReader {
             }
             Err(_) => {}
         }
-        
+
         // Fallback to standard non-SQPOLL rio
         let ring = rio::new()?;
         Ok(Self {
@@ -198,7 +206,10 @@ impl IoUringReader {
         Ok(Self { ring, file })
     }
 
-    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(path: P, _cpu_id: Option<u32>) -> io::Result<Self> {
+    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(
+        path: P,
+        _cpu_id: Option<u32>,
+    ) -> io::Result<Self> {
         Self::open(path)
     }
 }
@@ -217,19 +228,21 @@ impl IoUringReader {
                 } else {
                     None
                 };
-                
+
                 let (tx, rx) = std::sync::mpsc::channel();
-                let unique_id = coordinator.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                
+                let unique_id = coordinator
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
                 {
                     let mut pending = coordinator.pending.lock().unwrap();
                     pending.insert(unique_id, tx);
                 }
-                
+
                 if let Some(buf_idx) = buffer_index {
                     let buf_ptr = coordinator.buffers[buf_idx].as_ptr();
                     let buf_len = length as u32;
-                    
+
                     let read_op = opcode::ReadFixed::new(
                         types::Fd(self.file.as_raw_fd()),
                         buf_ptr,
@@ -237,7 +250,7 @@ impl IoUringReader {
                         buf_idx as u32,
                     )
                     .offset(offset as i64);
-                    
+
                     {
                         let mut ring = coordinator.ring.lock().unwrap();
                         unsafe {
@@ -251,9 +264,11 @@ impl IoUringReader {
                         }
                         let _ = ring.submitter().submit();
                     }
-                    
-                    let res = rx.recv().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-                    
+
+                    let res = rx
+                        .recv()
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
                     // IMPORTANT: Copy data from the registered buffer BEFORE returning
                     // it to the pool. Previously the buffer was returned first, which
                     // allowed another thread to overwrite it before copy_from_slice.
@@ -265,26 +280,23 @@ impl IoUringReader {
                         }
                         Err(e) => Err(e),
                     };
-                    
+
                     // Return index to pool only after data has been copied
                     {
                         let mut pool = coordinator.buffer_pool.lock().unwrap();
                         pool.push(buf_idx);
                     }
-                    
+
                     result
                 } else {
                     let mut temp_buf = vec![0u8; length];
                     let buf_ptr = temp_buf.as_mut_ptr();
                     let buf_len = length as u32;
-                    
-                    let read_op = opcode::Read::new(
-                        types::Fd(self.file.as_raw_fd()),
-                        buf_ptr,
-                        buf_len,
-                    )
-                    .offset(offset as i64);
-                    
+
+                    let read_op =
+                        opcode::Read::new(types::Fd(self.file.as_raw_fd()), buf_ptr, buf_len)
+                            .offset(offset as i64);
+
                     {
                         let mut ring = coordinator.ring.lock().unwrap();
                         unsafe {
@@ -298,8 +310,10 @@ impl IoUringReader {
                         }
                         let _ = ring.submitter().submit();
                     }
-                    
-                    let res = rx.recv().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+                    let res = rx
+                        .recv()
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
                     match res {
                         Ok(bytes_read) => {
                             temp_buf.truncate(bytes_read);
@@ -331,10 +345,13 @@ impl IoUringReader {
                     Ok(buf)
                 }
             } else {
-                Err(io::Error::new(io::ErrorKind::Other, "IoUringReader has no active engine"))
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "IoUringReader has no active engine",
+                ))
             }
         }
-        
+
         #[cfg(not(feature = "sqpoll"))]
         {
             let mut buf = vec![0u8; length];
@@ -385,7 +402,10 @@ impl IoUringReader {
         Ok(Self { file })
     }
 
-    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(path: P, _cpu_id: Option<u32>) -> io::Result<Self> {
+    pub fn open_with_sqpoll<P: AsRef<std::path::Path>>(
+        path: P,
+        _cpu_id: Option<u32>,
+    ) -> io::Result<Self> {
         Self::open(path)
     }
 
@@ -438,7 +458,7 @@ impl AsyncRandomAccess for IoUringReader {
             }
         })
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+        .map_err(io::Error::other)?
     }
 
     async fn size(&self) -> io::Result<u64> {

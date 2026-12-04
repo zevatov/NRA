@@ -17,6 +17,15 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
 ]
 dynamic = ["version"]
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch"]
+hf = ["datasets"]
+numpy = ["numpy"]
+jax = ["jax"]
+tf = ["tensorflow"]
+all = ["torch", "datasets", "numpy", "jax", "tensorflow"]
 
 [project.urls]
 Homepage = "https://github.com/zevatov/NRA"

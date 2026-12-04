@@ -30,6 +30,7 @@ pub struct StreamBetaWriter<W: Write + Seek> {
     recipes: Vec<FileRecipe>,
     codec: Codec,
     encryption_key: Option<[u8; 32]>,
+    archive_uuid: [u8; 16],
     block_size: usize,
 
     // Current solid block accumulator
@@ -73,6 +74,7 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
             recipes: Vec::new(),
             codec: Codec::Zstd,
             encryption_key: None,
+            archive_uuid: crate::manifest::generate_uuid(),
             block_size,
             current_block_raw: Vec::new(),
             current_block_chunks: Vec::new(),
@@ -93,7 +95,7 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
 
     /// Add a file to the archive. Blocks are flushed to disk when they reach ~4MB.
     pub fn add_file(&mut self, id: &str, data: &[u8]) -> io::Result<()> {
-        let recipe = self.store.ingest(id, data);
+        let recipe = self.store.ingest(id, data)?;
 
         // For each chunk in the recipe, if it's a new unique chunk, add to current block
         for hash in &recipe.chunk_hashes {
@@ -130,12 +132,6 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
 
         let mut compressed = compress(&self.current_block_raw, self.codec, 3, None)?;
 
-        // Encrypt if key is set
-        if let Some(ref key) = self.encryption_key {
-            compressed = crypto::encrypt_block(&compressed, key)?;
-        }
-
-        let crc32 = calc_crc32(&compressed);
         let current_pos = HEADER_SIZE as u64 + self.data_bytes_written;
         let aligned_pos = (current_pos + 4095) & !4095;
         let block_padding = aligned_pos - current_pos;
@@ -147,6 +143,13 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
         }
 
         let offset = aligned_pos;
+
+        if let Some(ref key) = self.encryption_key {
+            let aad = crypto::build_block_aad(&self.archive_uuid, offset);
+            compressed = crypto::encrypt_block(&compressed, key, &aad)?;
+        }
+
+        let crc32 = calc_crc32(&compressed);
 
         self.writer.write_all(&compressed)?;
         self.data_bytes_written += compressed.len() as u64;
@@ -170,12 +173,17 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
 
         // Build manifest
         let mut manifest = BetaManifest::new();
+        manifest.uuid = self.archive_uuid;
         manifest.summary.name = "NRA BETA Streaming Archive".to_string();
         manifest.summary.total_files = self.recipes.len() as u64;
         manifest.summary.total_chunks = self.store.unique_chunk_count() as u64;
         manifest.summary.dedup_ratio = self.store.dedup_ratio();
         manifest.summary.total_original_bytes = self.store.total_input_bytes;
         manifest.summary.total_stored_bytes = self.data_bytes_written;
+        manifest.summary.encrypted = self.encryption_key.is_some();
+        if self.encryption_key.is_some() {
+            manifest.summary.crypto_version = crypto::CRYPTO_VERSION_AAD_V1;
+        }
 
         // Build chunk_table from written blocks
         // We need a lookup: global_index → (block_idx in written_blocks)
@@ -183,7 +191,10 @@ impl<W: Write + Seek> StreamBetaWriter<W> {
             std::collections::HashMap::new();
         for (bi, block) in self.written_blocks.iter().enumerate() {
             for chunk in &block.chunks {
-                chunk_lookup.insert(chunk.global_index, (bi, chunk.inner_offset, chunk.original_size));
+                chunk_lookup.insert(
+                    chunk.global_index,
+                    (bi, chunk.inner_offset, chunk.original_size),
+                );
             }
         }
 
@@ -249,7 +260,8 @@ mod tests {
         let mut buf = Cursor::new(Vec::new());
         {
             let mut sw = StreamBetaWriter::new(&mut buf).unwrap();
-            sw.add_file("hello.txt", b"Hello from streaming writer!").unwrap();
+            sw.add_file("hello.txt", b"Hello from streaming writer!")
+                .unwrap();
             sw.add_file("data.bin", &[0xAB; 8192]).unwrap();
             sw.finalize().unwrap();
         }
@@ -258,7 +270,7 @@ mod tests {
         let path = std::env::temp_dir().join("nra_stream_test.nra");
         std::fs::write(&path, buf.into_inner()).unwrap();
 
-        let mut reader = BetaReader::open(&path).unwrap();
+        let reader = BetaReader::open(&path).unwrap();
         let hello = reader.read_file("hello.txt").unwrap();
         assert_eq!(&hello, b"Hello from streaming writer!");
 
@@ -281,7 +293,7 @@ mod tests {
         let path = std::env::temp_dir().join("nra_stream_lz4.nra");
         std::fs::write(&path, buf.into_inner()).unwrap();
 
-        let mut reader = BetaReader::open(&path).unwrap();
+        let reader = BetaReader::open(&path).unwrap();
         let data = reader.read_file("fast.bin").unwrap();
         assert_eq!(data, vec![0x42; 16384]);
 
@@ -296,15 +308,51 @@ mod tests {
         {
             let mut sw = StreamBetaWriter::new(&mut buf).unwrap();
             for i in 0..5 {
-                sw.add_file(&format!("dup_{}.bin", i), &shared_data).unwrap();
+                sw.add_file(&format!("dup_{}.bin", i), &shared_data)
+                    .unwrap();
             }
             sw.finalize().unwrap();
         }
 
         let raw_size = 5 * 65536;
         let archive_size = buf.get_ref().len();
-        eprintln!("Stream dedup: {} bytes archived from {} raw (ratio: {:.1}x)",
-            archive_size, raw_size, raw_size as f64 / archive_size as f64);
-        assert!(archive_size < raw_size / 3, "Dedup should reduce size significantly");
+        eprintln!(
+            "Stream dedup: {} bytes archived from {} raw (ratio: {:.1}x)",
+            archive_size,
+            raw_size,
+            raw_size as f64 / archive_size as f64
+        );
+        assert!(
+            archive_size < raw_size / 3,
+            "Dedup should reduce size significantly"
+        );
+    }
+
+    #[test]
+    fn encrypted_stream_roundtrip() {
+        let key = [0x5Au8; 32];
+        let plaintext = b"stream encrypted payload that must roundtrip";
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut sw = StreamBetaWriter::new(&mut buf).unwrap();
+            sw.set_encryption_key(key);
+            sw.add_file("secret.bin", plaintext).unwrap();
+            sw.finalize().unwrap();
+        }
+
+        let path = std::env::temp_dir().join("nra_stream_encrypted.nra");
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        let reader = BetaReader::open(&path).unwrap();
+        assert!(reader.manifest().summary.encrypted);
+        assert_eq!(
+            reader.manifest().summary.crypto_version,
+            crypto::CRYPTO_VERSION_AAD_V1
+        );
+        reader.set_decryption_key(key);
+        let data = reader.read_file("secret.bin").unwrap();
+        assert_eq!(&data, plaintext);
+
+        std::fs::remove_file(&path).ok();
     }
 }

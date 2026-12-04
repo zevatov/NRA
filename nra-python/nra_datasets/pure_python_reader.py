@@ -697,17 +697,36 @@ def mock_nra_module():
             def __init__(self, seed, total_size):
                 self._seed = seed
                 self._total_size = total_size
-            
-            def shard(self, epoch, rank, world_size):
-                """Return deterministic shard of indices for given rank."""
+
+            def permutation(self, epoch):
+                """Return the deterministic global permutation for an epoch."""
                 import random as _rnd
                 rng = _rnd.Random(self._seed + epoch)
                 indices = list(range(self._total_size))
                 rng.shuffle(indices)
-                return indices[rank::world_size]
-            
+                return indices
+
+            @staticmethod
+            def _validate_shard_args(rank, world_size):
+                if world_size <= 0:
+                    raise ValueError("world_size must be greater than zero")
+                if rank < 0 or rank >= world_size:
+                    raise ValueError(
+                        f"rank {rank} is outside world_size {world_size}"
+                    )
+
+            def shard(self, epoch, rank, world_size):
+                """Return deterministic shard of indices for given rank."""
+                self._validate_shard_args(rank, world_size)
+                return self.permutation(epoch)[rank::world_size]
+
             def shard_block_window(self, epoch, rank, world_size, window_size, files_per_block):
                 """Block-window shuffle fallback matching the logic of Rust implementation."""
+                self._validate_shard_args(rank, world_size)
+                if window_size <= 0 or files_per_block <= 0:
+                    raise ValueError(
+                        "window_size and files_per_block must be greater than zero"
+                    )
                 import random as _rnd
                 rng = _rnd.Random(self._seed + epoch)
                 total = self._total_size

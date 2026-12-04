@@ -6,8 +6,8 @@
 //! This turns NRA from a "training data format" into a
 //! "vector database for RAG pipelines" — the hottest use-case in AI 2025-2026.
 
-use std::collections::BinaryHeap;
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 /// A single embedding entry: file_id + vector.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -46,7 +46,10 @@ impl VectorIndex {
     }
 
     pub fn get_vector(&self, file_id: &str) -> Option<&Vec<f32>> {
-        self.entries.iter().find(|e| e.file_id == file_id).map(|e| &e.vector)
+        self.entries
+            .iter()
+            .find(|e| e.file_id == file_id)
+            .map(|e| &e.vector)
     }
 
     pub fn entries(&self) -> &Vec<EmbeddingEntry> {
@@ -98,14 +101,14 @@ impl VectorIndex {
                     delta,
                     file_id: entry.file_id.clone(),
                 });
-            } else if let Some(max) = heap.peek() {
-                if delta < max.delta {
-                    heap.pop();
-                    heap.push(MaxPoincareScoreEntry {
-                        delta,
-                        file_id: entry.file_id.clone(),
-                    });
-                }
+            } else if let Some(max) = heap.peek()
+                && delta < max.delta
+            {
+                heap.pop();
+                heap.push(MaxPoincareScoreEntry {
+                    delta,
+                    file_id: entry.file_id.clone(),
+                });
             }
         }
 
@@ -152,13 +155,14 @@ impl VectorIndex {
                     file_id: entry.file_id.clone(),
                 });
             } else if let Some(min) = heap.peek()
-                && similarity > min.score {
-                    heap.pop();
-                    heap.push(MinScoreEntry {
-                        score: similarity,
-                        file_id: entry.file_id.clone(),
-                    });
-                }
+                && similarity > min.score
+            {
+                heap.pop();
+                heap.push(MinScoreEntry {
+                    score: similarity,
+                    file_id: entry.file_id.clone(),
+                });
+            }
         }
 
         let mut results: Vec<SearchResult> = heap
@@ -191,8 +195,7 @@ impl VectorIndex {
 
     /// Serialize the index to JSON bytes.
     pub fn serialize(&self) -> Result<Vec<u8>, std::io::Error> {
-        serde_json::to_vec(&self.entries)
-            .map_err(std::io::Error::other)
+        serde_json::to_vec(&self.entries).map_err(std::io::Error::other)
     }
 
     /// Deserialize the index from JSON bytes.
@@ -231,7 +234,9 @@ impl PartialOrd for MaxPoincareScoreEntry {
 impl Ord for MaxPoincareScoreEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Standard ordering so BinaryHeap acts as a max-heap
-        self.delta.partial_cmp(&other.delta).unwrap_or(Ordering::Equal)
+        self.delta
+            .partial_cmp(&other.delta)
+            .unwrap_or(Ordering::Equal)
     }
 }
 
@@ -256,7 +261,10 @@ impl PartialOrd for MinScoreEntry {
 impl Ord for MinScoreEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Reverse ordering so BinaryHeap acts as a min-heap
-        other.score.partial_cmp(&self.score).unwrap_or(Ordering::Equal)
+        other
+            .score
+            .partial_cmp(&self.score)
+            .unwrap_or(Ordering::Equal)
     }
 }
 

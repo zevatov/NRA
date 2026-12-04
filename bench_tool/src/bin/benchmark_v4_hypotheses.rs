@@ -1,14 +1,14 @@
 use nra_core::{
-    beta_writer::BetaWriter,
     beta_reader::BetaReader,
+    beta_writer::BetaWriter,
     delta::delta_pack,
-    format::{NraHeader, HEADER_SIZE},
+    format::{HEADER_SIZE, NraHeader},
 };
+use rand::{Rng, distributions::Alphanumeric};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-use rand::{Rng, distributions::Alphanumeric};
 
 const NUM_FILES: usize = 2000;
 const APPEND_FILES: usize = 100;
@@ -19,9 +19,7 @@ fn generate_random_files(count: usize, prefix: &str) -> Vec<(String, Vec<u8>)> {
     for i in 0..count {
         let name = format!("{}_{:06}.txt", prefix, i);
         let size = rng.gen_range(512..1900); // 512B to 1.9KB (guarantees < 2KB CDC min size for 1 chunk)
-        let content: Vec<u8> = (0..size)
-            .map(|_| rng.sample(Alphanumeric) as u8)
-            .collect();
+        let content: Vec<u8> = (0..size).map(|_| rng.sample(Alphanumeric) as u8).collect();
         files.push((name, content));
     }
     files
@@ -35,7 +33,7 @@ fn get_manifest_size(path: &Path) -> u64 {
     header.manifest_size
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("==================================================");
     println!("NRA v4.0 (Varint v6 & Flat v5) Scientific Benchmark");
     println!("==================================================");
@@ -57,12 +55,16 @@ fn main() {
     let mut flat_writer = BetaWriter::new();
     flat_writer.set_varint_manifest(false);
     for (name, data) in &files {
-        flat_writer.add_file(name, data);
+        flat_writer.add_file(name, data)?;
     }
     flat_writer.save(&flat_path).unwrap();
     let flat_pack_time = start.elapsed();
     let flat_size = fs::metadata(&flat_path).unwrap().len();
-    println!("   Flat packed in {:.3} seconds. Archive size: {:.2} KB", flat_pack_time.as_secs_f64(), flat_size as f64 / 1024.0);
+    println!(
+        "   Flat packed in {:.3} seconds. Archive size: {:.2} KB",
+        flat_pack_time.as_secs_f64(),
+        flat_size as f64 / 1024.0
+    );
 
     // 3. Pack using Varint (V6) manifest
     println!("\n📦 Packing with Varint (V6) manifest...");
@@ -70,12 +72,16 @@ fn main() {
     let mut varint_writer = BetaWriter::new();
     varint_writer.set_varint_manifest(true);
     for (name, data) in &files {
-        varint_writer.add_file(name, data);
+        varint_writer.add_file(name, data)?;
     }
     varint_writer.save(&varint_path).unwrap();
     let varint_pack_time = start.elapsed();
     let varint_size = fs::metadata(&varint_path).unwrap().len();
-    println!("   Varint packed in {:.3} seconds. Archive size: {:.2} KB", varint_pack_time.as_secs_f64(), varint_size as f64 / 1024.0);
+    println!(
+        "   Varint packed in {:.3} seconds. Archive size: {:.2} KB",
+        varint_pack_time.as_secs_f64(),
+        varint_size as f64 / 1024.0
+    );
 
     // 4. Manifest sizes
     let flat_m_size = get_manifest_size(&flat_path);
@@ -86,7 +92,10 @@ fn main() {
     println!("\n📏 Manifest Size Comparison:");
     println!("   Flat (V5) Manifest Size: {} bytes", flat_m_size);
     println!("   Varint (V6) Manifest Size: {} bytes", varint_m_size);
-    println!("   Index Size Saving: {} bytes ({:.2}%)", size_saving, size_saving_pct);
+    println!(
+        "   Index Size Saving: {} bytes ({:.2}%)",
+        size_saving, size_saving_pct
+    );
 
     // 5. Measure random lookup latencies
     println!("\n⚡ Measuring random lookup latencies (1,000 queries)...");
@@ -125,21 +134,32 @@ fn main() {
     // 6. Benchmark delta packing appends
     println!("\n🛠 Simulating delta packing...");
     let delta_files = generate_random_files(APPEND_FILES, "appended");
-    let delta_list: Vec<(&str, &[u8])> = delta_files.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    let delta_list: Vec<(&str, &[u8])> = delta_files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
 
     // Flat delta
     println!("   Appending {} files to Flat archive...", APPEND_FILES);
     let start = Instant::now();
     let flat_new_chunks = delta_pack(&flat_path, &delta_list).unwrap();
     let flat_delta_time = start.elapsed();
-    println!("   Flat delta finished in {:.2?} ms (added {} chunks)", flat_delta_time.as_secs_f64() * 1000.0, flat_new_chunks);
+    println!(
+        "   Flat delta finished in {:.2?} ms (added {} chunks)",
+        flat_delta_time.as_secs_f64() * 1000.0,
+        flat_new_chunks
+    );
 
     // Varint delta
     println!("   Appending {} files to Varint archive...", APPEND_FILES);
     let start = Instant::now();
     let varint_new_chunks = delta_pack(&varint_path, &delta_list).unwrap();
     let varint_delta_time = start.elapsed();
-    println!("   Varint delta finished in {:.2?} ms (added {} chunks)", varint_delta_time.as_secs_f64() * 1000.0, varint_new_chunks);
+    println!(
+        "   Varint delta finished in {:.2?} ms (added {} chunks)",
+        varint_delta_time.as_secs_f64() * 1000.0,
+        varint_new_chunks
+    );
 
     // 7. Verify post-append integrity
     println!("\n✅ Verifying post-append integrity...");
@@ -151,11 +171,20 @@ fn main() {
 
     // Read first file
     assert_eq!(flat_reader_new.read_file(&files[0].0).unwrap(), files[0].1);
-    assert_eq!(varint_reader_new.read_file(&files[0].0).unwrap(), files[0].1);
+    assert_eq!(
+        varint_reader_new.read_file(&files[0].0).unwrap(),
+        files[0].1
+    );
 
     // Read appended file
-    assert_eq!(flat_reader_new.read_file(&delta_files[50].0).unwrap(), delta_files[50].1);
-    assert_eq!(varint_reader_new.read_file(&delta_files[50].0).unwrap(), delta_files[50].1);
+    assert_eq!(
+        flat_reader_new.read_file(&delta_files[50].0).unwrap(),
+        delta_files[50].1
+    );
+    assert_eq!(
+        varint_reader_new.read_file(&delta_files[50].0).unwrap(),
+        delta_files[50].1
+    );
     println!("   Verification successful! All data intact and 100% correct.");
 
     // Clean up
@@ -164,7 +193,7 @@ fn main() {
 
     // 8. Generate and save report
     let report = format!(
-r#"### 📊 Сравнительный отчет: NRA v5.0 (Flat) vs NRA v6.0 (Varint & Delta Appends)
+        r#"### 📊 Сравнительный отчет: NRA v5.0 (Flat) vs NRA v6.0 (Varint & Delta Appends)
 
 Был проведен научный замер на тестовом датасете из **{num_files} исходных файлов** (с последующей дозаписью **{append_files} файлов** через `delta_pack`):
 
@@ -195,17 +224,20 @@ r#"### 📊 Сравнительный отчет: NRA v5.0 (Flat) vs NRA v6.0 (
         compression_ratio = flat_m_size as f64 / varint_m_size as f64,
         flat_pack_time = flat_pack_time.as_secs_f64(),
         varint_pack_time = varint_pack_time.as_secs_f64(),
-        pack_time_pct = ((varint_pack_time.as_secs_f64() / flat_pack_time.as_secs_f64()) - 1.0) * 100.0,
+        pack_time_pct =
+            ((varint_pack_time.as_secs_f64() / flat_pack_time.as_secs_f64()) - 1.0) * 100.0,
         flat_avg_lat = flat_avg_lat,
         varint_avg_lat = varint_avg_lat,
         lat_change_pct = lat_change_pct,
         flat_delta_time = flat_delta_time.as_secs_f64() * 1000.0,
         varint_delta_time = varint_delta_time.as_secs_f64() * 1000.0,
-        delta_time_pct = ((varint_delta_time.as_secs_f64() / flat_delta_time.as_secs_f64()) - 1.0) * 100.0,
+        delta_time_pct =
+            ((varint_delta_time.as_secs_f64() / flat_delta_time.as_secs_f64()) - 1.0) * 100.0,
     );
 
     println!("\n📝 Saving report to artifacts...");
     let report_path = "/Users/stanislav/.gemini/antigravity/brain/b34c3a3f-0130-4f87-9556-5216dd61f78b/honest_benchmark_analysis.md";
-    fs::write(report_path, report).unwrap();
+    fs::write(report_path, report)?;
     println!("   Report saved successfully!");
+    Ok(())
 }

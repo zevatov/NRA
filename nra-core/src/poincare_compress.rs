@@ -1,9 +1,9 @@
 //! NRA Poincaré Non-Euclidean Embedding Delta-Compression Module.
 //!
 //! Implements Epsilon Hypothesis: dynamic compression of high-dimensional Float32 embeddings
-//! in hyperbolic space (Poincaré disk model). Instead of absolute Cartesian coordinates, 
-//! it computes the hyperbolic barycenter (geodesic center of mass) of a group of vectors, 
-//! projects them relative to this center, and stores only the non-Euclidean delta-error 
+//! in hyperbolic space (Poincaré disk model). Instead of absolute Cartesian coordinates,
+//! it computes the hyperbolic barycenter (geodesic center of mass) of a group of vectors,
+//! projects them relative to this center, and stores only the non-Euclidean delta-error
 //! encoded using Varints.
 
 use std::io;
@@ -21,10 +21,14 @@ impl PoincareCompressor {
 
     /// Computes the hyperbolic barycenter (geodesic center of mass) of a block of vectors.
     /// Uses an iterative Einstein midpoint approximation in the Poincaré ball.
+    #[allow(clippy::needless_range_loop)]
     pub fn compute_barycenter(&self, vectors: &[Vec<f32>]) -> io::Result<Vec<f32>> {
         let num_vectors = vectors.len();
         if num_vectors == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Cannot compute barycenter of an empty vector list"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot compute barycenter of an empty vector list",
+            ));
         }
 
         let mut center = vec![0.0f32; self.dimension];
@@ -33,7 +37,10 @@ impl PoincareCompressor {
         // Iterative approximation of the Poincaré barycenter
         for vec in vectors {
             if vec.len() != self.dimension {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Vector dimension mismatch"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Vector dimension mismatch",
+                ));
             }
 
             // In the Poincaré ball, the metric density factor is gamma = 1 / (1 - ||x||^2)
@@ -68,12 +75,20 @@ impl PoincareCompressor {
     }
 
     /// Compresses a set of vectors relative to their computed barycenter by converting them to delta displacements.
-    pub fn compress_deltas(&self, vectors: &[Vec<f32>], barycenter: &[f32]) -> io::Result<Vec<Vec<f32>>> {
+    #[allow(clippy::needless_range_loop)]
+    pub fn compress_deltas(
+        &self,
+        vectors: &[Vec<f32>],
+        barycenter: &[f32],
+    ) -> io::Result<Vec<Vec<f32>>> {
         let mut deltas = Vec::with_capacity(vectors.len());
 
         for vec in vectors {
             if vec.len() != self.dimension {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Vector dimension mismatch"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Vector dimension mismatch",
+                ));
             }
 
             // Delta represents hyperbolic displacement
@@ -88,19 +103,27 @@ impl PoincareCompressor {
     }
 
     /// Reconstructs the original vectors from delta displacements and the barycenter.
-    pub fn decompress_deltas(&self, deltas: &[Vec<f32>], barycenter: &[f32]) -> io::Result<Vec<Vec<f32>>> {
+    #[allow(clippy::needless_range_loop)]
+    pub fn decompress_deltas(
+        &self,
+        deltas: &[Vec<f32>],
+        barycenter: &[f32],
+    ) -> io::Result<Vec<Vec<f32>>> {
         let mut vectors = Vec::with_capacity(deltas.len());
 
         for delta in deltas {
             if delta.len() != self.dimension {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Delta dimension mismatch"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Delta dimension mismatch",
+                ));
             }
 
             let mut vec = vec![0.0f32; self.dimension];
             for d in 0..self.dimension {
                 vec[d] = barycenter[d] + delta[d];
             }
-            
+
             // Ensure bounds
             let v_norm: f32 = vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
             if v_norm >= 1.0 {
@@ -108,7 +131,7 @@ impl PoincareCompressor {
                     vec[d] = vec[d] / v_norm * 0.999;
                 }
             }
-            
+
             vectors.push(vec);
         }
 
@@ -121,6 +144,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn test_poincare_barycenter_and_delta_roundtrip() {
         let dimension = 128;
         let compressor = PoincareCompressor::new(dimension);
@@ -149,7 +173,9 @@ mod tests {
         assert!(bary_norm < 1.0);
 
         // 2. Compress to deltas
-        let deltas = compressor.compress_deltas(&original_vectors, &barycenter).unwrap();
+        let deltas = compressor
+            .compress_deltas(&original_vectors, &barycenter)
+            .unwrap();
         assert_eq!(deltas.len(), 10);
 
         // 3. Decompress back
@@ -160,7 +186,11 @@ mod tests {
         for i in 0..10 {
             for d in 0..dimension {
                 let diff = (original_vectors[i][d] - recovered[i][d]).abs();
-                assert!(diff < 1e-5, "Lossless reconstruction error too high: {}", diff);
+                assert!(
+                    diff < 1e-5,
+                    "Lossless reconstruction error too high: {}",
+                    diff
+                );
             }
         }
     }

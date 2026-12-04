@@ -3,6 +3,11 @@ import unittest
 import tempfile
 import time
 import shutil
+import pytest
+try:
+    import torch  # noqa: F401
+except ImportError:
+    pytest.skip("torch extra not available", allow_module_level=True)
 import nra
 from nra_datasets.pytorch import NRAMapDataset, NRAIterableDataset
 from nra_datasets.metamorphic import MetamorphicManager

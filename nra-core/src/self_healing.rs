@@ -4,26 +4,26 @@
 //! holographic semantic fallback reconstruction (Gamma), and the next-generation
 //! Poincaré EMA Trajectory Predictor (Zeta) for predictive multi-worker prefetching.
 
-use std::io;
 use crate::beta_reader::BetaReader;
 use crate::vector_index::VectorIndex;
+use std::io;
 
 /// Computes the XOR parity block for a group of equal-sized blocks.
 pub fn generate_parity_block(blocks: &[Vec<u8>]) -> Vec<u8> {
     if blocks.is_empty() {
         return Vec::new();
     }
-    
+
     // Find the max block size to allocate parity buffer
     let max_len = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
     let mut parity = vec![0u8; max_len];
-    
+
     for block in blocks {
         for (i, &byte) in block.iter().enumerate() {
             parity[i] ^= byte;
         }
     }
-    
+
     parity
 }
 
@@ -31,10 +31,10 @@ pub fn generate_parity_block(blocks: &[Vec<u8>]) -> Vec<u8> {
 pub fn reconstruct_via_parity(
     corrupt_idx: usize,
     healthy_blocks: &[Vec<u8>],
-    parity_block: &[u8]
+    parity_block: &[u8],
 ) -> Vec<u8> {
     let mut recovered = parity_block.to_vec();
-    
+
     for (i, block) in healthy_blocks.iter().enumerate() {
         if i == corrupt_idx {
             continue;
@@ -45,7 +45,7 @@ pub fn reconstruct_via_parity(
             }
         }
     }
-    
+
     recovered
 }
 
@@ -53,32 +53,35 @@ pub fn reconstruct_via_parity(
 /// it queries the Poincaré Vector Index to find the semantically closest neighbor file
 /// that is fully intact, and returns its content as a safe fallback to prevent training crashes.
 pub fn get_holographic_fallback(file_id: &str, reader: &BetaReader) -> io::Result<Vec<u8>> {
-    eprintln!("🚨 [Holographic Fallback] Catastrophic block failure on '{}'. Attempting semantic manifold reconstruction...", file_id);
-    
+    eprintln!(
+        "🚨 [Holographic Fallback] Catastrophic block failure on '{}'. Attempting semantic manifold reconstruction...",
+        file_id
+    );
+
     // Check if VectorIndex is loaded in reader
     let vector_index_guard = reader.get_vector_index().read().unwrap();
-    if let Some(ref idx) = *vector_index_guard {
-        if let Some(target_vec) = idx.get_vector(file_id) {
-            // Search Poincaré space for closest intact neighbors
-            let neighbors = idx.search_poincare(target_vec, 10);
-            for neighbor in neighbors {
-                if neighbor.file_id != file_id {
-                    // Check if this neighbor is intact
-                    if reader.file_size(&neighbor.file_id).is_some() {
-                        eprintln!(
-                            "🔮 [Holographic Fallback] Successfully reconstructed '{}' using semantic neighbor '{}' (Poincaré dist: {:.4})",
-                            file_id, neighbor.file_id, neighbor.score
-                        );
-                        // Read and return the neighbor's intact data
-                        if let Ok(data) = reader.read_file(&neighbor.file_id) {
-                            return Ok(data);
-                        }
+    if let Some(ref idx) = *vector_index_guard
+        && let Some(target_vec) = idx.get_vector(file_id)
+    {
+        // Search Poincaré space for closest intact neighbors
+        let neighbors = idx.search_poincare(target_vec, 10);
+        for neighbor in neighbors {
+            if neighbor.file_id != file_id {
+                // Check if this neighbor is intact
+                if reader.file_size(&neighbor.file_id).is_some() {
+                    eprintln!(
+                        "🔮 [Holographic Fallback] Successfully reconstructed '{}' using semantic neighbor '{}' (Poincaré dist: {:.4})",
+                        file_id, neighbor.file_id, neighbor.score
+                    );
+                    // Read and return the neighbor's intact data
+                    if let Ok(data) = reader.read_file(&neighbor.file_id) {
+                        return Ok(data);
                     }
                 }
             }
         }
     }
-    
+
     // Hard fallback: return a zero-filled buffer or a placeholder
     let size = reader.file_size(file_id).unwrap_or(1024) as usize;
     eprintln!(
@@ -99,6 +102,7 @@ pub struct PoincareEmaPredictor {
     has_history: bool,
 }
 
+#[allow(clippy::needless_range_loop)]
 impl PoincareEmaPredictor {
     pub fn new(dimension: usize, alpha: f32) -> Self {
         Self {
@@ -112,7 +116,11 @@ impl PoincareEmaPredictor {
 
     /// Updates the EMA state with the current query vector in the Poincaré disk.
     pub fn update(&mut self, current_vector: &[f32]) {
-        assert_eq!(current_vector.len(), self.dimension, "Input vector dimension mismatch");
+        assert_eq!(
+            current_vector.len(),
+            self.dimension,
+            "Input vector dimension mismatch"
+        );
 
         if !self.has_history {
             self.ema_vector = current_vector.to_vec();
@@ -124,7 +132,8 @@ impl PoincareEmaPredictor {
         self.prev_ema_vector = self.ema_vector.clone();
         for i in 0..self.dimension {
             // Apply exponential smoothing
-            self.ema_vector[i] = self.alpha * current_vector[i] + (1.0f32 - self.alpha) * self.ema_vector[i];
+            self.ema_vector[i] =
+                self.alpha * current_vector[i] + (1.0f32 - self.alpha) * self.ema_vector[i];
         }
 
         // Project back onto the Poincaré disk boundary if out of bounds (norm < 1.0)
@@ -137,7 +146,12 @@ impl PoincareEmaPredictor {
     }
 
     /// Predicts future semantic requests by extrapolating the trajectory and querying the vector index.
-    pub fn predict_and_prefetch(&self, lookahead_steps: f32, top_k: usize, index: &VectorIndex) -> Vec<String> {
+    pub fn predict_and_prefetch(
+        &self,
+        lookahead_steps: f32,
+        top_k: usize,
+        index: &VectorIndex,
+    ) -> Vec<String> {
         if !self.has_history {
             return Vec::new();
         }
@@ -145,7 +159,8 @@ impl PoincareEmaPredictor {
         let mut predicted_vector = vec![0.0f32; self.dimension];
         for i in 0..self.dimension {
             // Geodesic-like linear extrapolation in the disk space
-            predicted_vector[i] = self.ema_vector[i] + lookahead_steps * (self.ema_vector[i] - self.prev_ema_vector[i]);
+            predicted_vector[i] = self.ema_vector[i]
+                + lookahead_steps * (self.ema_vector[i] - self.prev_ema_vector[i]);
         }
 
         // Norm boundary constraint check
@@ -169,6 +184,12 @@ pub struct MarkovChainPredictor {
     last_file_id: Option<String>,
 }
 
+impl Default for MarkovChainPredictor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MarkovChainPredictor {
     pub fn new() -> Self {
         Self {
@@ -180,7 +201,7 @@ impl MarkovChainPredictor {
     /// Observe a request for a file ID.
     pub fn observe(&mut self, file_id: &str) {
         if let Some(ref last) = self.last_file_id {
-            let counts = self.transitions.entry(last.clone()).or_insert_with(std::collections::HashMap::new);
+            let counts = self.transitions.entry(last.clone()).or_default();
             *counts.entry(file_id.to_string()).or_insert(0) += 1;
         }
         self.last_file_id = Some(file_id.to_string());
@@ -192,7 +213,11 @@ impl MarkovChainPredictor {
             let mut sorted: Vec<_> = counts.iter().collect();
             // Sort by transition frequency in descending order
             sorted.sort_by(|a, b| b.1.cmp(a.1));
-            sorted.into_iter().take(top_k).map(|(k, _)| k.clone()).collect()
+            sorted
+                .into_iter()
+                .take(top_k)
+                .map(|(k, _)| k.clone())
+                .collect()
         } else {
             Vec::new()
         }
@@ -221,7 +246,7 @@ mod tests {
         // Reconstruct b2 using b1, b3 and parity by skipping index 1 (b2) from full blocks list
         let healthy_blocks = vec![b1, b2.clone(), b3];
         let recovered = reconstruct_via_parity(1, &healthy_blocks, &parity);
-        
+
         assert_eq!(recovered, b2);
     }
 

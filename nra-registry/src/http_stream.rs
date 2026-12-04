@@ -4,8 +4,8 @@
 //! into HTTP Range requests (`Range: bytes=X-Y`).
 
 use nra_core::AsyncRandomAccess;
-use reqwest::header::{RANGE, CONTENT_LENGTH};
 use reqwest::Client;
+use reqwest::header::{CONTENT_LENGTH, RANGE};
 use std::io;
 
 /// Maximum number of retry attempts for transient HTTP errors (503, timeouts).
@@ -71,16 +71,19 @@ impl AsyncRandomAccess for HttpRandomAccess {
 
             // Retry on 503 Service Unavailable (S3 throttling)
             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-                last_err = Some(io::Error::other(
-                    format!("HTTP 503 (attempt {}/{})", attempt + 1, MAX_RETRIES),
-                ));
+                last_err = Some(io::Error::other(format!(
+                    "HTTP 503 (attempt {}/{})",
+                    attempt + 1,
+                    MAX_RETRIES
+                )));
                 continue;
             }
 
             if status != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(io::Error::other(
-                    format!("HTTP error: expected 206 Partial Content, got {}", status),
-                ));
+                return Err(io::Error::other(format!(
+                    "HTTP error: expected 206 Partial Content, got {}",
+                    status
+                )));
             }
 
             let bytes = res
@@ -102,9 +105,7 @@ impl AsyncRandomAccess for HttpRandomAccess {
             return Ok(bytes.to_vec());
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            io::Error::other("HTTP request failed after all retries")
-        }))
+        Err(last_err.unwrap_or_else(|| io::Error::other("HTTP request failed after all retries")))
     }
 
     async fn size(&self) -> io::Result<u64> {
@@ -116,18 +117,17 @@ impl AsyncRandomAccess for HttpRandomAccess {
             .map_err(|e| io::Error::other(e.to_string()))?;
 
         if !res.status().is_success() {
-            return Err(io::Error::other(
-                format!("HTTP HEAD error: {}", res.status()),
-            ));
+            return Err(io::Error::other(format!(
+                "HTTP HEAD error: {}",
+                res.status()
+            )));
         }
 
         let len_str = res
             .headers()
             .get(CONTENT_LENGTH)
             .and_then(|val| val.to_str().ok())
-            .ok_or_else(|| {
-                io::Error::other("Missing Content-Length header")
-            })?;
+            .ok_or_else(|| io::Error::other("Missing Content-Length header"))?;
 
         len_str
             .parse::<u64>()

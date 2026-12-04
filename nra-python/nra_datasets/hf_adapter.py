@@ -6,16 +6,13 @@ allowing NRA archives to be loaded as Hugging Face `Dataset` or `IterableDataset
 Adheres strictly to the lazy-loading pattern to prevent ImportError crashes if `datasets` is not installed.
 """
 
-import os
 import logging
 from typing import Callable, Optional, Union, Dict, Any, Generator
-
-from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 
 logger = logging.getLogger(__name__)
 
 def load_nra_as_hf(
-    source: Union[str, NRAMapDataset, NRACloudDataset, NRAIterableDataset],
+    source: Union[str, Any],
     transform: Optional[Callable[[bytes], Any]] = None,
     features: Optional[Any] = None,
     streaming: bool = False,
@@ -53,6 +50,8 @@ def load_nra_as_hf(
             "The 'datasets' library is required to use the Hugging Face adapter. "
             "Please install it via `pip install datasets`."
         )
+
+    from .pytorch import NRAMapDataset, NRACloudDataset, NRAIterableDataset
 
     # 1. Resolve source to an NRA PyTorch Dataset
     nra_dataset = None
@@ -119,7 +118,7 @@ class NRAHFAdapter:
     """
     @staticmethod
     def to_hf(
-        dataset: Union[NRAMapDataset, NRACloudDataset, NRAIterableDataset],
+        dataset: Any,
         features: Optional[Any] = None,
         streaming: bool = True
     ) -> Any:

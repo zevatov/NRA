@@ -17,8 +17,13 @@ sys.path.insert(0, "/Users/stanislav/Desktop/проекты/NRA/nra/nra-python")
 from nra_datasets.pytorch import NRAIterableDataset
 from nra_datasets.threaded_loader import NRAThreadedDataLoader
 
-HF_TOKEN = "REDACTED_HF_TOKEN"
-os.environ["HF_TOKEN"] = HF_TOKEN
+def _hf_token():
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise SystemExit("HF_TOKEN or HUGGING_FACE_HUB_TOKEN must be set")
+    return token
+
+os.environ.setdefault("HF_TOKEN", _hf_token())
 HF_USERNAME = "zevatov"
 REPO_ID = f"{HF_USERNAME}/nra-benchmark-v2"
 

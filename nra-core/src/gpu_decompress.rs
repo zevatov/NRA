@@ -47,7 +47,9 @@ pub fn decompress_batch_gpu(
     decompressed_ptrs: &[*mut u8],
     max_decompressed_sizes: &[usize],
     decryption_key: Option<&[u8; 32]>,
+    aad: &[u8],
 ) -> io::Result<Vec<usize>> {
+    let _aad = aad;
     let batch_size = compressed_ptrs.len();
     if batch_size == 0 {
         return Ok(Vec::new());
@@ -56,9 +58,12 @@ pub fn decompress_batch_gpu(
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     {
         if cfg!(debug_assertions) {
-            eprintln!("🚀 [GPU Decompress] Processing batch of {} blocks in GPU VRAM (device {})", batch_size, _device_id);
+            eprintln!(
+                "🚀 [GPU Decompress] Processing batch of {} blocks in GPU VRAM (device {})",
+                batch_size, _device_id
+            );
         }
-        
+
         // 1. If decryption is needed, run the custom CUDA decrypt kernel in-place on the compressed data in VRAM
         // NOTE: In the current Python integration, compressed_ptrs come from
         // `torch.frombuffer(bytearray(comp_data)).data_ptr()`, which are HOST-side
@@ -72,16 +77,23 @@ pub fn decompress_batch_gpu(
                 let block_ptr = compressed_ptrs[i];
                 let block_size = compressed_sizes[i];
                 if block_size < 28 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Encrypted block size is too small"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Encrypted block size is too small",
+                    ));
                 }
-                
+
                 unsafe {
                     let mut nonce = [0u8; 12];
                     std::ptr::copy_nonoverlapping(block_ptr, nonce.as_mut_ptr(), 12);
                     nonces.extend_from_slice(&nonce);
-                    
+
                     let mut tag = [0u8; 16];
-                    std::ptr::copy_nonoverlapping(block_ptr.add(block_size - 16), tag.as_mut_ptr(), 16);
+                    std::ptr::copy_nonoverlapping(
+                        block_ptr.add(block_size - 16),
+                        tag.as_mut_ptr(),
+                        16,
+                    );
                     tags.extend_from_slice(&tag);
                 }
             }
@@ -90,7 +102,8 @@ pub fn decompress_batch_gpu(
                 // Cast compressed_ptrs to mutable for in-place decrypt.
                 // SAFETY: The caller ensures these are writable buffers (bytearray-backed
                 // tensors in the Python layer, not read-only PyBytes).
-                let mutable_ptrs: Vec<*mut u8> = compressed_ptrs.iter().map(|&p| p as *mut u8).collect();
+                let mutable_ptrs: Vec<*mut u8> =
+                    compressed_ptrs.iter().map(|&p| p as *mut u8).collect();
                 let res = run_aes_256_gcm_decrypt_kernel(
                     mutable_ptrs.as_ptr() as *const *mut u8,
                     compressed_sizes.as_ptr(),
@@ -100,7 +113,10 @@ pub fn decompress_batch_gpu(
                     tags.as_ptr(),
                 );
                 if res != 0 {
-                    return Err(io::Error::new(io::ErrorKind::Other, "GPU AES decryption kernel failed"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "GPU AES decryption kernel failed",
+                    ));
                 }
             }
         }
@@ -109,9 +125,13 @@ pub fn decompress_batch_gpu(
         let max_decomp_size = max_decompressed_sizes.iter().copied().max().unwrap_or(0);
         let mut temp_size: usize = 0;
         unsafe {
-            let res = nvcompBatchedZstdDecompressGetTempSize(batch_size, max_decomp_size, &mut temp_size);
+            let res =
+                nvcompBatchedZstdDecompressGetTempSize(batch_size, max_decomp_size, &mut temp_size);
             if res != 0 {
-                return Err(io::Error::new(io::ErrorKind::Other, "nvcompGetTempSize failed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "nvcompGetTempSize failed",
+                ));
             }
         }
 
@@ -124,7 +144,10 @@ pub fn decompress_batch_gpu(
         unsafe {
             let res = cudaMalloc(&mut temp_gpu_ptr, temp_size);
             if res != 0 {
-                return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Failed to allocate temporary GPU memory for nvcomp"));
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "Failed to allocate temporary GPU memory for nvcomp",
+                ));
             }
         }
 
@@ -150,14 +173,19 @@ pub fn decompress_batch_gpu(
             // Without sync, actual_decompressed_sizes may contain garbage values.
             let sync_res = cudaDeviceSynchronize();
             if sync_res != 0 {
-                return Err(io::Error::new(io::ErrorKind::Other, 
-                    format!("cudaDeviceSynchronize failed with code {}", sync_res)));
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("cudaDeviceSynchronize failed with code {}", sync_res),
+                ));
             }
 
             cudaFree(temp_gpu_ptr);
 
             if res != 0 {
-                return Err(io::Error::new(io::ErrorKind::Other, "nvcompBatchedZstdDecompressAsync failed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "nvcompBatchedZstdDecompressAsync failed",
+                ));
             }
         }
 
@@ -179,7 +207,8 @@ pub fn decompress_batch_gpu(
         unsafe impl Sync for SafeMutPtr {}
 
         let comp_safe: Vec<SafePtr> = compressed_ptrs.iter().map(|&p| SafePtr(p)).collect();
-        let decomp_safe: Vec<SafeMutPtr> = decompressed_ptrs.iter().map(|&p| SafeMutPtr(p)).collect();
+        let decomp_safe: Vec<SafeMutPtr> =
+            decompressed_ptrs.iter().map(|&p| SafeMutPtr(p)).collect();
 
         // Parallel CPU Fallback using Rayon.
         // SAFETY: rayon::scope guarantees all spawned work completes before
@@ -195,13 +224,17 @@ pub fn decompress_batch_gpu(
                 .map(|i| {
                     // SAFETY: comp_safe[i].0 points to caller-owned memory that is
                     // guaranteed alive for the duration of this rayon::scope.
-                    let compressed_slice = unsafe {
-                        std::slice::from_raw_parts(comp_safe[i].0, compressed_sizes[i])
-                    };
+                    let compressed_slice =
+                        unsafe { std::slice::from_raw_parts(comp_safe[i].0, compressed_sizes[i]) };
 
                     let decompressed_data = if let Some(key) = decryption_key {
                         let mut decrypt_buf = Vec::new();
-                        crate::crypto::decrypt_block_inplace(compressed_slice, key, &mut decrypt_buf)?;
+                        crate::crypto::decrypt_block_inplace(
+                            compressed_slice,
+                            key,
+                            aad,
+                            &mut decrypt_buf,
+                        )?;
                         crate::codec::decompress(&decrypt_buf, None)?
                     } else {
                         crate::codec::decompress(compressed_slice, None)?
@@ -211,7 +244,10 @@ pub fn decompress_batch_gpu(
                     if actual_len > max_decompressed_sizes[i] {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
-                            format!("Decompressed block {} size {} exceeds maximum buffer limit {}", i, actual_len, max_decompressed_sizes[i])
+                            format!(
+                                "Decompressed block {} size {} exceeds maximum buffer limit {}",
+                                i, actual_len, max_decompressed_sizes[i]
+                            ),
                         ));
                     }
 
@@ -219,7 +255,11 @@ pub fn decompress_batch_gpu(
                     // buffer of at least max_decompressed_sizes[i] bytes, alive
                     // for the duration of this rayon::scope.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(decompressed_data.as_ptr(), decomp_safe[i].0, actual_len);
+                        std::ptr::copy_nonoverlapping(
+                            decompressed_data.as_ptr(),
+                            decomp_safe[i].0,
+                            actual_len,
+                        );
                     }
 
                     Ok(actual_len)

@@ -10,6 +10,7 @@ nra-core = { path = "../nra-core" }
 clap.workspace = true
 anyhow.workspace = true
 nra-registry = { path = "../nra-registry" }
+blake3.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
@@ -17,10 +18,15 @@ rayon.workspace = true
 tar.workspace = true
 zip.workspace = true
 flate2.workspace = true
-fuser = { workspace = true, optional = true }
 libc.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+fuser = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3.10.1"
 
 [features]
 default = ["fuse"]

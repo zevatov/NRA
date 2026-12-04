@@ -3,8 +3,8 @@
 //! Provides schema parsing, remote Bloom-manifest download & signature verification,
 //! and solid block streaming via HTTP Range Requests.
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use std::io;
-use ed25519_dalek::{VerifyingKey, Signature, Verifier};
 
 /// Represents a parsed nra:// URL.
 /// Schema format: nra://<host>/<dataset_hash>/<file_path>
@@ -24,7 +24,9 @@ impl NraUrl {
         let rest = &url["nra://".len()..];
         let parts: Vec<&str> = rest.splitn(3, '/').collect();
         if parts.len() < 3 {
-            return Err("Invalid URL format, expected nra://<host>/<dataset_hash>/<file_path>".to_string());
+            return Err(
+                "Invalid URL format, expected nra://<host>/<dataset_hash>/<file_path>".to_string(),
+            );
         }
         Ok(Self {
             host: parts[0].to_string(),
@@ -78,21 +80,21 @@ impl BloomManifest {
 
     /// Verifies the authenticity of the Bloom manifest using Ed25519 signature validation.
     pub fn verify_signature(&self, public_key_bytes: &[u8; 32]) -> bool {
-        if let Ok(public_key) = VerifyingKey::from_bytes(public_key_bytes) {
-            if let Ok(sig) = Signature::from_slice(&self.signature) {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(self.dataset_hash.as_bytes());
-                hasher.update(&self.bloom_bits);
-                hasher.update(&self.num_hashes.to_le_bytes());
-                for l in &self.landmarks {
-                    hasher.update(&l.offset.to_le_bytes());
-                    hasher.update(&l.compressed_size.to_le_bytes());
-                    hasher.update(&l.uncompressed_size.to_le_bytes());
-                    hasher.update(&l.crc32.to_le_bytes());
-                }
-                let msg = hasher.finalize();
-                return public_key.verify(msg.as_bytes(), &sig).is_ok();
+        if let Ok(public_key) = VerifyingKey::from_bytes(public_key_bytes)
+            && let Ok(sig) = Signature::from_slice(&self.signature)
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(self.dataset_hash.as_bytes());
+            hasher.update(&self.bloom_bits);
+            hasher.update(&self.num_hashes.to_le_bytes());
+            for l in &self.landmarks {
+                hasher.update(&l.offset.to_le_bytes());
+                hasher.update(&l.compressed_size.to_le_bytes());
+                hasher.update(&l.uncompressed_size.to_le_bytes());
+                hasher.update(&l.crc32.to_le_bytes());
             }
+            let msg = hasher.finalize();
+            return public_key.verify(msg.as_bytes(), &sig).is_ok();
         }
         false
     }
@@ -132,7 +134,7 @@ impl BloomManifest {
             } else {
                 if let Some(pos) = line.find(':') {
                     let key = line[..pos].trim();
-                    let val = line[pos+1..].trim();
+                    let val = line[pos + 1..].trim();
                     match key {
                         "HASH" => dataset_hash = val.to_string(),
                         "SIGNATURE" => {
@@ -164,7 +166,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     let mut res = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
         if i + 2 <= s.len() {
-            let b = u8::from_str_radix(&s[i..i+2], 16).map_err(|e| e.to_string())?;
+            let b = u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string())?;
             res.push(b);
         }
     }
@@ -189,24 +191,33 @@ impl NraProtocolClient {
     /// Fetch a signed remote Bloom-manifest.
     pub fn fetch_manifest(&self, host: &str, dataset_hash: &str) -> io::Result<BloomManifest> {
         let url = format!("http://{}/manifest/{}.nra.txt", host, dataset_hash);
-        let resp = self.client.get(&url)
+        let resp = self
+            .client
+            .get(&url)
             .send()
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
-        
+
         if !resp.status().is_success() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("Manifest not found at url: {}", url)));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Manifest not found at url: {}", url),
+            ));
         }
 
-        let text = resp.text()
+        let text = resp
+            .text()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let manifest = BloomManifest::parse_text(&text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        if let Some(key) = self.pub_key {
-            if !manifest.verify_signature(&key) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Signature verification failed for remote manifest"));
-            }
+        if let Some(key) = self.pub_key
+            && !manifest.verify_signature(&key)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Signature verification failed for remote manifest",
+            ));
         }
 
         Ok(manifest)
@@ -220,25 +231,39 @@ impl NraProtocolClient {
         landmark: &Landmark,
     ) -> io::Result<Vec<u8>> {
         let url = format!("http://{}/data/{}.nra", host, dataset_hash);
-        let range_header = format!("bytes={}-{}", landmark.offset, landmark.offset + landmark.compressed_size as u64 - 1);
-        
-        let resp = self.client.get(&url)
+        let range_header = format!(
+            "bytes={}-{}",
+            landmark.offset,
+            landmark.offset + landmark.compressed_size as u64 - 1
+        );
+
+        let resp = self
+            .client
+            .get(&url)
             .header("Range", range_header)
             .send()
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
 
         if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("Failed to fetch block range for url: {}", url)));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Failed to fetch block range for url: {}", url),
+            ));
         }
 
-        let bytes = resp.bytes()
+        let bytes = resp
+            .bytes()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             .to_vec();
 
         if bytes.len() != landmark.compressed_size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("Range request returned {} bytes instead of expected {}", bytes.len(), landmark.compressed_size),
+                format!(
+                    "Range request returned {} bytes instead of expected {}",
+                    bytes.len(),
+                    landmark.compressed_size
+                ),
             ));
         }
 
@@ -247,7 +272,10 @@ impl NraProtocolClient {
         if computed_crc != landmark.crc32 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("CRC32 mismatch: expected 0x{:08X}, got 0x{:08X}", landmark.crc32, computed_crc),
+                format!(
+                    "CRC32 mismatch: expected 0x{:08X}, got 0x{:08X}",
+                    landmark.crc32, computed_crc
+                ),
             ));
         }
 

@@ -14,6 +14,7 @@ cuda = []
 sqpoll = ["dep:io-uring"]
 
 [dependencies]
+rand.workspace = true
 zstd.workspace = true
 zstd-safe.workspace = true
 sha2.workspace = true
@@ -28,12 +29,14 @@ tokio = { version = "1.39", default-features = false, features = ["sync"] }
 lz4_flex.workspace = true
 aes-gcm.workspace = true
 rayon.workspace = true
-fuser = { workspace = true, optional = true }
 libc = { workspace = true }
 memmap2 = "0.9.10"
 base64 = "0.22.1"
 reqwest = { workspace = true, features = ["blocking"] }
 ed25519-dalek = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+fuser = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rio = "0.9"
@@ -44,6 +47,7 @@ io-uring = { version = "0.7", optional = true }
 tempfile = "3.10.1"
 rand.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zstd.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { workspace = true }

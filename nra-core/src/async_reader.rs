@@ -26,7 +26,11 @@ const MAX_MANIFEST_SIZE: u64 = 1 << 30;
 /// Abstract trait for stateless, asynchronous random access (e.g. HTTP Range).
 pub trait AsyncRandomAccess: Send + Sync {
     /// Read exactly `length` bytes at `offset`.
-    fn read_at(&self, offset: u64, length: usize) -> impl std::future::Future<Output = io::Result<Vec<u8>>> + Send;
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> impl std::future::Future<Output = io::Result<Vec<u8>>> + Send;
 
     /// Get the total size of the resource, if known.
     fn size(&self) -> impl std::future::Future<Output = io::Result<u64>> + Send;
@@ -101,7 +105,7 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         let is_v6 = manifest_buf.starts_with(crate::varint_manifest::MANIFEST_MAGIC_V6);
         let manifest = if is_v6 {
             let varint_man = crate::varint_manifest::VarintManifest::deserialize(&manifest_buf)?;
-            varint_man.to_flat_manifest().to_beta_manifest()
+            varint_man.to_flat_manifest()?.to_beta_manifest()
         } else if is_flat {
             let flat = crate::manifest::FlatManifest::deserialize(&manifest_buf)?;
             flat.to_beta_manifest()
@@ -113,7 +117,10 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
         let dictionary = if let Some(dict_b64) = &manifest.dictionary {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             Some(STANDARD.decode(dict_b64).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Dictionary decode error: {}", e))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Dictionary decode error: {}", e),
+                )
             })?)
         } else {
             None
@@ -197,10 +204,10 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     pub fn get_file_block_offset(&self, file_id: &str) -> Option<u64> {
         if let Some(&idx) = self.file_index.get(file_id) {
             let file_record = &self.manifest.files[idx];
-            if let Some(chunk_hash) = file_record.chunks.first() {
-                if let Some(&idx) = self.chunk_index.get(chunk_hash) {
-                    return Some(self.manifest.chunk_table[idx].offset);
-                }
+            if let Some(chunk_hash) = file_record.chunks.first()
+                && let Some(&idx) = self.chunk_index.get(chunk_hash)
+            {
+                return Some(self.manifest.chunk_table[idx].offset);
             }
         }
         None
@@ -210,10 +217,9 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     pub async fn read_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
         self.metrics.record_file_read();
 
-        let idx = self
-            .file_index
-            .get(file_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest"))?;
+        let idx = self.file_index.get(file_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "File not found in BETA manifest")
+        })?;
         let file_record = &self.manifest.files[*idx];
 
         let expected_size = file_record.original_size as usize;
@@ -230,7 +236,9 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
                 io::ErrorKind::InvalidData,
                 format!(
                     "Reconstructed size mismatch for '{}': expected {}, got {}",
-                    file_id, expected_size, result.len()
+                    file_id,
+                    expected_size,
+                    result.len()
                 ),
             ));
         }
@@ -265,10 +273,10 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
             let mut cache = self.block_cache.lock().await;
 
             // If already cached, nothing to do
-            if let Some(existing) = cache.entries.get(&block_offset) {
-                if existing.initialized() {
-                    return Ok(());
-                }
+            if let Some(existing) = cache.entries.get(&block_offset)
+                && existing.initialized()
+            {
+                return Ok(());
             }
 
             // Evict oldest block if cache is full
@@ -333,15 +341,12 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     /// only the first one performs the HTTP fetch + Zstd decompression.
     /// The remaining N-1 tasks await the same OnceCell future.
     async fn read_chunk(&self, chunk_hash: &[u8; 32]) -> io::Result<Vec<u8>> {
-        let idx = *self
-            .chunk_index
-            .get(chunk_hash)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Chunk not found: {:?}", chunk_hash),
-                )
-            })?;
+        let idx = *self.chunk_index.get(chunk_hash).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Chunk not found: {:?}", chunk_hash),
+            )
+        })?;
 
         let record = &self.manifest.chunk_table[idx];
         let block_offset = record.offset;
@@ -428,7 +433,9 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
                 io::ErrorKind::InvalidData,
                 format!(
                     "Chunk inner offset out of bounds: {}..{} > {}",
-                    inner_offset, end, block_data.len()
+                    inner_offset,
+                    end,
+                    block_data.len()
                 ),
             ));
         }
@@ -442,18 +449,20 @@ impl<R: AsyncRandomAccess> AsyncBetaReader<R> {
     pub async fn read_block_decompressed(&self, block_offset: u64) -> io::Result<Vec<u8>> {
         self.ensure_block_loaded(block_offset).await?;
         let cache = self.block_cache.lock().await;
-        if let Some(cell) = cache.entries.get(&block_offset) {
-            if let Some(data) = cell.get() {
-                return Ok(data.clone());
-            }
+        if let Some(cell) = cache.entries.get(&block_offset)
+            && let Some(data) = cell.get()
+        {
+            return Ok(data.clone());
         }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Block at offset {} was loaded but could not be retrieved", block_offset),
+            format!(
+                "Block at offset {} was loaded but could not be retrieved",
+                block_offset
+            ),
         ))
     }
 }
-
 
 /// Prefetch API — available when the reader is wrapped in Arc.
 ///
@@ -479,12 +488,11 @@ impl<R: AsyncRandomAccess + 'static> AsyncBetaReader<R> {
             // fetched on-demand later if needed.
 
             // 1. Check block_cache — skip if already decompressed
-            if let Ok(cache) = self.block_cache.try_lock() {
-                if let Some(cell) = cache.entries.get(&offset) {
-                    if cell.initialized() {
-                        continue;
-                    }
-                }
+            if let Ok(cache) = self.block_cache.try_lock()
+                && let Some(cell) = cache.entries.get(&offset)
+                && cell.initialized()
+            {
+                continue;
             }
 
             // 2. Check in_flight — skip if already being fetched

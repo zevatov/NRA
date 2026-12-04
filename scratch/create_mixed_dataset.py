@@ -14,7 +14,11 @@ sys.path.insert(0, "/Users/stanislav/Desktop/проекты/NRA/nra/nra-python")
 import nra
 from nra_datasets.pytorch import NRAIterableDataset
 
-HF_TOKEN = "REDACTED_HF_TOKEN"
+def _hf_token():
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise SystemExit("HF_TOKEN or HUGGING_FACE_HUB_TOKEN must be set")
+    return token
 
 def pil_to_bytes(img):
     buf = io.BytesIO()
@@ -143,7 +147,8 @@ def main():
     print(f"Verification PASSED! Read all {count} samples successfully.")
 
     # 6. Upload to Hugging Face
-    api = HfApi(token=HF_TOKEN)
+    hf_token = _hf_token()
+    api = HfApi(token=hf_token)
     user_info = api.whoami()
     username = user_info["name"]
     repo_id = f"{username}/nra-benchmark-v2"
@@ -154,7 +159,7 @@ def main():
         path_in_repo="mixed_train.nra",
         repo_id=repo_id,
         repo_type="dataset",
-        token=HF_TOKEN
+        token=hf_token
     )
 
     print(f"Uploading mixed_train.tar to {repo_id}...")
@@ -163,7 +168,7 @@ def main():
         path_in_repo="mixed_train.tar",
         repo_id=repo_id,
         repo_type="dataset",
-        token=HF_TOKEN
+        token=hf_token
     )
     print("Upload complete!")
 

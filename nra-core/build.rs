@@ -9,7 +9,7 @@ fn main() {
     if target_os == "linux" && has_ebpf {
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
         let status = Command::new("clang")
-            .args(&[
+            .args([
                 "-O2",
                 "-target",
                 "bpf",
@@ -25,7 +25,9 @@ fn main() {
                 println!("cargo:rerun-if-changed=src/nra_prefetch.bpf.c");
             }
             _ => {
-                panic!("Failed to compile eBPF program 'src/nra_prefetch.bpf.c'. Make sure clang and libbpf development headers are installed.");
+                panic!(
+                    "Failed to compile eBPF program 'src/nra_prefetch.bpf.c'. Make sure clang and libbpf development headers are installed."
+                );
             }
         }
     }

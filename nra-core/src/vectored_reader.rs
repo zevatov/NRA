@@ -20,18 +20,21 @@ pub fn read_vectored(file: &File, requests: &mut [VectoredReadRequest]) -> io::R
     #[cfg(unix)]
     {
         use rayon::prelude::*;
-        let res: Result<(), io::Error> = requests.par_iter_mut().map(|req| {
-            let mut bytes_read = 0;
-            while bytes_read < req.buf.len() {
-                let chunk = &mut req.buf[bytes_read..];
-                let n = file.read_at(chunk, req.offset + bytes_read as u64)?;
-                if n == 0 {
-                    break;
+        let res: Result<(), io::Error> = requests
+            .par_iter_mut()
+            .map(|req| {
+                let mut bytes_read = 0;
+                while bytes_read < req.buf.len() {
+                    let chunk = &mut req.buf[bytes_read..];
+                    let n = file.read_at(chunk, req.offset + bytes_read as u64)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_read += n;
                 }
-                bytes_read += n;
-            }
-            Ok(())
-        }).collect();
+                Ok(())
+            })
+            .collect();
         res
     }
     #[cfg(not(unix))]

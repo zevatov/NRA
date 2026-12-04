@@ -27,10 +27,14 @@ impl NraHeader {
         Self::new_with_block_size(manifest_size, data_section_offset, 4 * 1024 * 1024)
     }
 
-    pub fn new_with_block_size(manifest_size: u64, data_section_offset: u64, block_size: usize) -> Self {
+    pub fn new_with_block_size(
+        manifest_size: u64,
+        data_section_offset: u64,
+        block_size: usize,
+    ) -> Self {
         Self {
             version: FORMAT_VERSION,
-            flags: ((block_size + 1023) / 1024) as u16, // block size in KB
+            flags: block_size.div_ceil(1024) as u16, // block size in KB
             manifest_offset: HEADER_SIZE as u64,
             manifest_size,
             data_section_offset,
@@ -60,14 +64,20 @@ impl NraHeader {
         if buf[0..4] != MAGIC_BYTES {
             return Err("Invalid NRA magic bytes");
         }
-        let version = u16::from_le_bytes(buf[4..6].try_into().unwrap());
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
         if version == 0 || version > FORMAT_VERSION {
             return Err("Unsupported NRA format version");
         }
-        let flags = u16::from_le_bytes(buf[6..8].try_into().unwrap());
-        let manifest_offset = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let manifest_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-        let data_section_offset = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+        let flags = u16::from_le_bytes([buf[6], buf[7]]);
+        let mut manifest_offset_bytes = [0u8; 8];
+        manifest_offset_bytes.copy_from_slice(&buf[8..16]);
+        let manifest_offset = u64::from_le_bytes(manifest_offset_bytes);
+        let mut manifest_size_bytes = [0u8; 8];
+        manifest_size_bytes.copy_from_slice(&buf[16..24]);
+        let manifest_size = u64::from_le_bytes(manifest_size_bytes);
+        let mut data_section_offset_bytes = [0u8; 8];
+        data_section_offset_bytes.copy_from_slice(&buf[24..32]);
+        let data_section_offset = u64::from_le_bytes(data_section_offset_bytes);
 
         if manifest_offset < HEADER_SIZE as u64 {
             return Err("Manifest offset is inside the header region");
@@ -108,5 +118,12 @@ mod tests {
         header.version = 99;
         let bytes = header.to_bytes();
         assert!(NraHeader::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn header_size_is_32_bytes() {
+        assert_eq!(HEADER_SIZE, 32);
+        let header = NraHeader::new(512, 544);
+        assert_eq!(header.to_bytes().len(), 32);
     }
 }

@@ -1,6 +1,7 @@
 use crate::checksum::calc_crc32;
 use crate::compression::decompress_zstd;
 use crate::format::{HEADER_SIZE, NraHeader};
+use crate::limits::{self, MAX_COMPRESSED_BLOCK, MAX_FILE_ORIGINAL, MAX_MANIFEST_BYTES};
 use crate::manifest::{Compression, FileRecord, Manifest};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -23,17 +24,11 @@ impl NraReader {
         let header = NraHeader::from_bytes(&header_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        // Sanity check: don't allocate absurd amounts of memory
-        if header.manifest_size > 1_073_741_824 {
-            // 1 GiB limit for manifest
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Manifest size exceeds 1 GiB safety limit",
-            ));
-        }
+        let manifest_len =
+            limits::checked_len(header.manifest_size, MAX_MANIFEST_BYTES, "manifest_size")?;
 
         // Read manifest
-        let mut manifest_buf = vec![0u8; header.manifest_size as usize];
+        let mut manifest_buf = vec![0u8; manifest_len];
         file.seek(SeekFrom::Start(header.manifest_offset))?;
         file.read_exact(&mut manifest_buf)?;
 
@@ -71,29 +66,14 @@ impl NraReader {
         let expected_crc = record.crc32;
         let compression = record.compression;
 
-        // Safety: cap decompressed size to prevent zip-bomb style attacks
-        if original_size > 4_294_967_296 {
-            // 4 GiB per file
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "File original_size exceeds 4 GiB safety limit",
-            ));
-        }
+        let original_len = limits::checked_len(original_size, MAX_FILE_ORIGINAL, "original_size")?;
+        let compressed_len = limits::checked_len(
+            compressed_size as u64,
+            MAX_COMPRESSED_BLOCK,
+            "compressed_size",
+        )?;
 
-        // Safety: cap compressed block size to prevent OOM from malicious manifests
-        const MAX_COMPRESSED_BLOCK: usize = 512 * 1024 * 1024; // 512 MiB
-        if compressed_size > MAX_COMPRESSED_BLOCK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Compressed block size {} exceeds {} MiB safety limit",
-                    compressed_size,
-                    MAX_COMPRESSED_BLOCK / (1024 * 1024)
-                ),
-            ));
-        }
-
-        let mut buf = vec![0u8; compressed_size];
+        let mut buf = vec![0u8; compressed_len];
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(&mut buf)?;
 
@@ -123,7 +103,9 @@ impl NraReader {
 
         // Extract the specific file from the chunk using inner_offset
         let start = inner_offset as usize;
-        let end = start + original_size as usize;
+        let end = start
+            .checked_add(original_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Inner offset overflow"))?;
 
         if end > decompressed.len() {
             return Err(io::Error::new(
@@ -133,5 +115,28 @@ impl NraReader {
         }
 
         Ok(decompressed[start..end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::NraHeader;
+
+    #[test]
+    fn open_rejects_1gib_manifest_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge_manifest.nra");
+        let mut header = NraHeader::new(1_073_741_824, 32);
+        header.manifest_size = 1_073_741_824;
+        let mut bytes = header.to_bytes().to_vec();
+        bytes.resize(64, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = match NraReader::open(&path) {
+            Ok(_) => panic!("expected InvalidData for oversized manifest"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("manifest_size"));
     }
 }

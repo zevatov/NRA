@@ -79,8 +79,9 @@ impl MmapTensorReader {
         let mut map = HashMap::new();
 
         for name in st.names() {
-            let tensor_view = st.tensor(name)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}", e)))?;
+            let tensor_view = st.tensor(name).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}", e))
+            })?;
             let offset = tensor_view.data().as_ptr() as usize - base_ptr;
             let length = tensor_view.data().len();
             map.insert(
@@ -137,7 +138,7 @@ impl MmapTensorReader {
 /// On macOS and other platforms: Fallbacks transparently to `MmapTensorReader` (Unified Memory),
 /// emulating the target device loading.
 pub mod gpudirect {
-    use super::{TensorInfo, MmapTensorReader};
+    use super::{MmapTensorReader, TensorInfo};
     #[cfg(target_os = "linux")]
     use serde::Deserialize;
     use std::path::Path;
@@ -159,12 +160,8 @@ pub mod gpudirect {
     #[cfg(target_os = "linux")]
     impl GdsReader {
         pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-            let handle = kvik_rs::FileHandle::open(
-                path.as_ref(),
-                "r",
-                0o644,
-                kvik_rs::CompatMode::Auto,
-            )?;
+            let handle =
+                kvik_rs::FileHandle::open(path.as_ref(), "r", 0o644, kvik_rs::CompatMode::Auto)?;
 
             // 1. Read the first 8 bytes (header size)
             let mut size_buf = [0u8; 8];
@@ -176,8 +173,13 @@ pub mod gpudirect {
             handle.read_host(&mut header_buf, 8)?;
 
             // 3. Parse JSON
-            let header_map: std::collections::HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Failed to parse JSON: {}", e)))?;
+            let header_map: std::collections::HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&header_buf).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to parse JSON: {}", e),
+                    )
+                })?;
 
             let mut tensor_offsets = std::collections::HashMap::new();
             let data_start_offset = 8 + header_size;
@@ -186,8 +188,12 @@ pub mod gpudirect {
                 if name == "__metadata__" {
                     continue;
                 }
-                let entry: SafeTensorHeaderEntry = serde_json::from_value(val)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Failed to parse tensor entry: {}", e)))?;
+                let entry: SafeTensorHeaderEntry = serde_json::from_value(val).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to parse tensor entry: {}", e),
+                    )
+                })?;
 
                 let offset = data_start_offset + entry.data_offsets.0;
                 let length = entry.data_offsets.1 - entry.data_offsets.0;
@@ -226,7 +232,12 @@ pub mod gpudirect {
         /// # Safety
         ///
         /// `gpu_ptr` must point to a valid GPU device memory buffer of at least the tensor's size in bytes.
-        pub unsafe fn read_tensor_to_device(&self, name: &str, gpu_ptr: *mut std::ffi::c_void, dev_offset: u64) -> std::io::Result<usize> {
+        pub unsafe fn read_tensor_to_device(
+            &self,
+            name: &str,
+            gpu_ptr: *mut std::ffi::c_void,
+            dev_offset: u64,
+        ) -> std::io::Result<usize> {
             let info = self.tensor_offsets.get(name).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -238,7 +249,8 @@ pub mod gpudirect {
 
             // Cast raw pointer to generic mutable reference to satisfy kvik-rs signature
             let dev_ref = unsafe { &mut *(gpu_ptr as *mut u8) };
-            self.handle.read(dev_ref, length, file_offset as u64, dev_offset)?;
+            self.handle
+                .read(dev_ref, length, file_offset as u64, dev_offset)?;
 
             Ok(length)
         }
@@ -273,7 +285,12 @@ pub mod gpudirect {
         /// # Safety
         ///
         /// `gpu_ptr` must point to a memory buffer (e.g. host allocation in tests) of at least the tensor's size in bytes.
-        pub unsafe fn read_tensor_to_device(&self, name: &str, gpu_ptr: *mut std::ffi::c_void, dev_offset: u64) -> std::io::Result<usize> {
+        pub unsafe fn read_tensor_to_device(
+            &self,
+            name: &str,
+            gpu_ptr: *mut std::ffi::c_void,
+            dev_offset: u64,
+        ) -> std::io::Result<usize> {
             let bytes = self.mmap_reader.get_tensor_bytes(name)?;
             let len = bytes.len();
 
@@ -299,23 +316,15 @@ mod tests {
         // 1. Create a dummy SafeTensors file
         let data1 = vec![1u8, 2, 3, 4];
         let data2 = vec![5u8, 6, 7, 8, 9, 10, 11, 12];
-        
+
         let mut tensors = HashMap::new();
         tensors.insert(
             "tensor_a".to_string(),
-            safetensors::tensor::TensorView::new(
-                safetensors::Dtype::U8,
-                vec![4],
-                &data1,
-            ).unwrap(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![4], &data1).unwrap(),
         );
         tensors.insert(
             "tensor_b".to_string(),
-            safetensors::tensor::TensorView::new(
-                safetensors::Dtype::U8,
-                vec![8],
-                &data2,
-            ).unwrap(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![8], &data2).unwrap(),
         );
 
         let serialized = safetensors::tensor::serialize(&tensors, &None).unwrap();
@@ -332,16 +341,20 @@ mod tests {
         // Verify shape
         let info_a = infos.iter().find(|i| i.name == "tensor_a").unwrap();
         assert_eq!(info_a.shape, vec![4]);
-        
+
         // 4. Emulate reading to "device" using a CPU buffer acting as GPU pointer
         let mut dest_buffer = vec![0u8; 8];
         unsafe {
             let gpu_ptr = dest_buffer.as_mut_ptr() as *mut std::ffi::c_void;
-            let read_bytes = reader.read_tensor_to_device("tensor_a", gpu_ptr, 0).unwrap();
+            let read_bytes = reader
+                .read_tensor_to_device("tensor_a", gpu_ptr, 0)
+                .unwrap();
             assert_eq!(read_bytes, 4);
             assert_eq!(&dest_buffer[0..4], &[1u8, 2, 3, 4]);
 
-            let read_bytes_b = reader.read_tensor_to_device("tensor_b", gpu_ptr, 0).unwrap();
+            let read_bytes_b = reader
+                .read_tensor_to_device("tensor_b", gpu_ptr, 0)
+                .unwrap();
             assert_eq!(read_bytes_b, 8);
             assert_eq!(&dest_buffer, &[5u8, 6, 7, 8, 9, 10, 11, 12]);
         }

@@ -19,13 +19,17 @@ impl EbpfPrefetcher {
     }
 
     pub fn register_archive(&mut self, fd: i32, size: u64) -> io::Result<()> {
-        println!("🦀 [eBPF Prefetcher] Registering archive FD {} (size: {} bytes)", fd, size);
+        println!(
+            "🦀 [eBPF Prefetcher] Registering archive FD {} (size: {} bytes)",
+            fd, size
+        );
         if let Some(ref mut obj) = self.skel {
             if let Some(mut maps) = obj.maps_mut() {
                 if let Some(mut nra_files) = maps.find_map_mut("nra_files") {
                     let fd_bytes = fd.to_ne_bytes();
                     let size_bytes = size.to_ne_bytes();
-                    nra_files.update(&fd_bytes, &size_bytes, libbpf_rs::MapFlags::ANY)
+                    nra_files
+                        .update(&fd_bytes, &size_bytes, libbpf_rs::MapFlags::ANY)
                         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
                 }
             }
@@ -43,7 +47,8 @@ impl EbpfPrefetcher {
             .open_memory("nra_prefetch.bpf.o", bpf_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        let mut load_obj = open_obj.load()
+        let mut load_obj = open_obj
+            .load()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         // Attach tracepoint programs
@@ -58,19 +63,25 @@ impl EbpfPrefetcher {
         let mut builder = libbpf_rs::RingBufferBuilder::new();
         if let Some(ref maps) = load_obj.maps() {
             if let Some(events_map) = maps.find_map("events") {
-                builder.add(events_map, move |data| {
-                    if data.len() >= 16 {
-                        let fd = i32::from_ne_bytes(data[0..4].try_into().unwrap());
-                        let offset = u64::from_ne_bytes(data[4..12].try_into().unwrap());
-                        let length = u32::from_ne_bytes(data[12..16].try_into().unwrap());
-                        callback(fd, offset, length);
-                    }
-                    0
-                }).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                builder
+                    .add(events_map, move |data| {
+                        if data.len() >= 16 {
+                            let fd = i32::from_ne_bytes(data[0..4].try_into().unwrap());
+                            let offset = u64::from_ne_bytes(data[4..12].try_into().unwrap());
+                            let length = u32::from_ne_bytes(data[12..16].try_into().unwrap());
+                            callback(fd, offset, length);
+                        }
+                        0
+                    })
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
             }
         }
 
-        self.ringbuf = Some(builder.build().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
+        self.ringbuf = Some(
+            builder
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?,
+        );
         self.skel = Some(load_obj);
 
         // Spawn poll thread
@@ -93,6 +104,12 @@ impl EbpfPrefetcher {
 pub struct EbpfPrefetcher;
 
 #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+impl Default for EbpfPrefetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EbpfPrefetcher {
     pub fn new() -> Self {
         Self

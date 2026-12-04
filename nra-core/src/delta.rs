@@ -33,10 +33,7 @@ const DEFAULT_SOLID_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 ///
 /// # Returns
 /// Number of new unique chunks added (0 if everything was deduplicated).
-pub fn delta_pack(
-    archive_path: &Path,
-    new_files: &[(&str, &[u8])],
-) -> io::Result<usize> {
+pub fn delta_pack(archive_path: &Path, new_files: &[(&str, &[u8])]) -> io::Result<usize> {
     delta_pack_with_block_size(archive_path, new_files, DEFAULT_SOLID_BLOCK_SIZE)
 }
 
@@ -58,12 +55,49 @@ pub fn delta_pack_with_block_size(
     let reader = BetaReader::open(archive_path)?;
     let old_manifest = reader.manifest().clone();
 
+    // Дубликаты id против архива и внутри партии отклоняем до любых мутаций (F095)
+    {
+        use std::collections::HashSet;
+        let existing: HashSet<&str> = old_manifest.files.iter().map(|f| f.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        for (id, _) in new_files {
+            if existing.contains(id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("file id '{id}' already exists in archive"),
+                ));
+            }
+            if !seen.insert(*id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("duplicate file id '{id}' in append batch"),
+                ));
+            }
+            crate::limits::safe_relative_path(id)?;
+        }
+    }
+
+    let mut encrypted = old_manifest.summary.encrypted;
+    if !encrypted {
+        for file_id in reader.file_ids() {
+            if let Some(r) = reader.lookup_file_record(file_id)
+                && (r.flags & crate::crypto::FLAG_ENCRYPTED) != 0
+            {
+                encrypted = true;
+                break;
+            }
+        }
+    }
+    drop(reader);
+    if encrypted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "encrypted delta append is not supported",
+        ));
+    }
+
     // Build set of known chunk hashes
-    let known_hashes: HashSet<[u8; 32]> = old_manifest
-        .chunk_table
-        .iter()
-        .map(|c| c.hash)
-        .collect();
+    let known_hashes: HashSet<[u8; 32]> = old_manifest.chunk_table.iter().map(|c| c.hash).collect();
 
     // Phase 2: Ingest new files, identify truly new chunks
     use rayon::prelude::*;
@@ -73,7 +107,7 @@ pub fn delta_pack_with_block_size(
     let prechunked: Vec<_> = new_files
         .par_iter()
         .map(|&(id, data)| dedup::chunk_data(id, data))
-        .collect();
+        .collect::<io::Result<Vec<_>>>()?;
 
     let mut store = ChunkStore::new();
     let mut recipes = Vec::new();
@@ -133,7 +167,10 @@ pub fn delta_pack_with_block_size(
     }
 
     // Phase 4: Open archive for appending
-    let mut file = OpenOptions::new().read(true).write(true).open(archive_path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive_path)?;
 
     // Find the end of existing data blocks (= old manifest offset, since manifest is after data)
     let mut header_buf = [0u8; HEADER_SIZE];
@@ -198,11 +235,8 @@ pub fn delta_pack_with_block_size(
     merged_manifest.summary.total_chunks = merged_manifest.chunk_table.len() as u64;
 
     // Recalculate summary stats that delta invalidated
-    merged_manifest.summary.total_original_bytes = merged_manifest
-        .files
-        .iter()
-        .map(|f| f.original_size)
-        .sum();
+    merged_manifest.summary.total_original_bytes =
+        merged_manifest.files.iter().map(|f| f.original_size).sum();
     merged_manifest.summary.total_stored_bytes = {
         // Sum of unique compressed block sizes (deduplicate by offset to avoid double-counting)
         let mut seen_offsets = std::collections::HashSet::new();
@@ -222,10 +256,13 @@ pub fn delta_pack_with_block_size(
     };
 
     // Serialize new manifest after the new data blocks
-    let manifest_bytes = if was_flat && merged_manifest.files.iter().all(|f| f.chunks.len() == 1) && merged_manifest.dictionary.is_none() {
+    let manifest_bytes = if was_flat
+        && merged_manifest.files.iter().all(|f| f.chunks.len() == 1)
+        && merged_manifest.dictionary.is_none()
+    {
         // Sort recipes lexically for fast flat / varint lookups
         merged_manifest.files.sort_by(|a, b| a.id.cmp(&b.id));
-        
+
         let mut string_table = Vec::new();
         let mut string_offsets = Vec::new();
         for f in &merged_manifest.files {
@@ -234,33 +271,48 @@ pub fn delta_pack_with_block_size(
             string_table.extend_from_slice(f.id.as_bytes());
             string_table.push(0);
         }
-        
+
         let mut chunk_lookup = std::collections::HashMap::new();
         for c in &merged_manifest.chunk_table {
             chunk_lookup.insert(c.hash, c.clone());
         }
-        
+
         let mut records = Vec::new();
         for (idx, f) in merged_manifest.files.iter().enumerate() {
             let chunk_hash = f.chunks[0];
             let c = chunk_lookup.get(&chunk_hash).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Missing chunk record for file recipe")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Missing chunk record for file recipe",
+                )
             })?;
-            
-            let flags = if merged_manifest.summary.encrypted { 0x100 } else { 0 };
-            
+
+            let flags = if merged_manifest.summary.encrypted {
+                crate::crypto::FLAG_ENCRYPTED
+            } else {
+                0
+            };
+
+            fn u32_of(v: u64, what: &str) -> io::Result<u32> {
+                u32::try_from(v).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{what} {v} does not fit u32"),
+                    )
+                })
+            }
             records.push(crate::manifest::FlatFileRecord {
                 hash: chunk_hash,
                 block_offset: c.offset,
-                inner_offset: c.inner_offset as u32,
-                original_size: f.original_size as u32,
-                compressed_size: c.compressed_size as u32,
+                inner_offset: u32_of(c.inner_offset, "inner_offset")?,
+                original_size: u32_of(f.original_size, "original_size")?,
+                compressed_size: u32_of(c.compressed_size, "compressed_size")?,
                 crc32: c.crc32,
                 flags,
                 string_offset: string_offsets[idx],
             });
         }
-        
+
         let flat_manifest = crate::manifest::FlatManifest {
             total_files: merged_manifest.files.len() as u32,
             total_chunks: merged_manifest.summary.total_chunks as u32,
@@ -270,9 +322,10 @@ pub fn delta_pack_with_block_size(
             string_table,
             uuid: merged_manifest.uuid,
         };
-        
+
         if was_varint {
-            let varint_man = crate::varint_manifest::VarintManifest::from_flat_manifest(&flat_manifest);
+            let varint_man =
+                crate::varint_manifest::VarintManifest::from_flat_manifest(&flat_manifest);
             varint_man.serialize()
         } else {
             flat_manifest.serialize()
@@ -305,18 +358,18 @@ pub fn delta_pack_with_block_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beta_writer::BetaWriter;
     use crate::beta_reader::BetaReader;
+    use crate::beta_writer::BetaWriter;
     use std::fs::File;
 
     #[test]
-    fn delta_pack_adds_files() {
+    fn delta_pack_adds_files() -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::temp_dir().join("nra_delta_test.nra");
 
         // Create initial archive with 2 files
         let mut writer = BetaWriter::new();
-        writer.add_file("original_1.txt", b"This is the first file.");
-        writer.add_file("original_2.txt", b"This is the second file.");
+        writer.add_file("original_1.txt", b"This is the first file.")?;
+        writer.add_file("original_2.txt", b"This is the second file.")?;
         writer.save(&path).unwrap();
 
         // Verify initial state
@@ -346,16 +399,17 @@ mod tests {
         assert_eq!(&f4, b"Fourth file, also new.");
 
         std::fs::remove_file(&path).ok();
+        Ok(())
     }
 
     #[test]
-    fn delta_pack_dedup_existing_chunks() {
+    fn delta_pack_dedup_existing_chunks() -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::temp_dir().join("nra_delta_dedup.nra");
         let shared = vec![0xABu8; 32768]; // 32KB
 
         // Create initial archive
         let mut writer = BetaWriter::new();
-        writer.add_file("v1.bin", &shared);
+        writer.add_file("v1.bin", &shared)?;
         writer.save(&path).unwrap();
 
         let size_before = std::fs::metadata(&path).unwrap().len();
@@ -365,7 +419,10 @@ mod tests {
         let new_chunks = delta_pack(&path, &new_files).unwrap();
 
         let size_after = std::fs::metadata(&path).unwrap().len();
-        eprintln!("Delta dedup: before={} after={} new_chunks={}", size_before, size_after, new_chunks);
+        eprintln!(
+            "Delta dedup: before={} after={} new_chunks={}",
+            size_before, size_after, new_chunks
+        );
 
         // Should have 0 new chunks (all deduplicated)
         assert_eq!(new_chunks, 0, "Identical data should be fully deduplicated");
@@ -377,14 +434,15 @@ mod tests {
         assert_eq!(v2, shared);
 
         std::fs::remove_file(&path).ok();
+        Ok(())
     }
 
     #[test]
-    fn test_delta_pack_flat_manifest_preserves_format() {
+    fn test_delta_pack_flat_manifest_preserves_format() -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::temp_dir().join("nra_delta_flat.nra");
 
         let mut writer = BetaWriter::new();
-        writer.add_file("original_1.txt", b"First file flat!");
+        writer.add_file("original_1.txt", b"First file flat!")?;
         writer.save(&path).unwrap();
 
         // Verify it was Flat
@@ -416,19 +474,27 @@ mod tests {
 
         let reader = BetaReader::open(&path).unwrap();
         assert_eq!(reader.file_ids().len(), 2);
-        assert_eq!(reader.read_file("original_1.txt").unwrap(), b"First file flat!");
-        assert_eq!(reader.read_file("delta_2.txt").unwrap(), b"Second file flat appended!");
+        assert_eq!(
+            reader.read_file("original_1.txt").unwrap(),
+            b"First file flat!"
+        );
+        assert_eq!(
+            reader.read_file("delta_2.txt").unwrap(),
+            b"Second file flat appended!"
+        );
 
         std::fs::remove_file(&path).ok();
+        Ok(())
     }
 
     #[test]
-    fn test_delta_pack_varint_manifest_preserves_format() {
+    fn test_delta_pack_varint_manifest_preserves_format() -> Result<(), Box<dyn std::error::Error>>
+    {
         let path = std::env::temp_dir().join("nra_delta_varint.nra");
 
         let mut writer = BetaWriter::new();
         writer.set_varint_manifest(true);
-        writer.add_file("original_1.txt", b"First file varint!");
+        writer.add_file("original_1.txt", b"First file varint!")?;
         writer.save(&path).unwrap();
 
         // Verify it was V6
@@ -460,9 +526,48 @@ mod tests {
 
         let reader = BetaReader::open(&path).unwrap();
         assert_eq!(reader.file_ids().len(), 2);
-        assert_eq!(reader.read_file("original_1.txt").unwrap(), b"First file varint!");
-        assert_eq!(reader.read_file("delta_2.txt").unwrap(), b"Second file varint appended!");
+        assert_eq!(
+            reader.read_file("original_1.txt").unwrap(),
+            b"First file varint!"
+        );
+        assert_eq!(
+            reader.read_file("delta_2.txt").unwrap(),
+            b"Second file varint appended!"
+        );
 
         std::fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_delta_pack_is_blocked_before_write() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join("nra_delta_encrypted_block.nra");
+        let key = [0x44u8; 32];
+        let mut writer = BetaWriter::new();
+        writer.set_encryption_key(key);
+        writer.add_file("secret.txt", b"do not append")?;
+        writer.save(&path).unwrap();
+
+        let before = std::fs::read(&path).unwrap();
+        let meta_before = std::fs::metadata(&path).unwrap();
+        let mtime_before = meta_before.modified().ok();
+
+        let err = delta_pack(&path, &[("extra.txt", b"nope" as &[u8])]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("encrypted delta append is not supported")
+        );
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after, "archive bytes must be unchanged");
+        if let (Some(before_t), Ok(after_meta)) = (mtime_before, std::fs::metadata(&path))
+            && let Ok(after_t) = after_meta.modified()
+        {
+            assert_eq!(before_t, after_t, "mtime must be unchanged");
+        }
+
+        std::fs::remove_file(&path).ok();
+        Ok(())
     }
 }

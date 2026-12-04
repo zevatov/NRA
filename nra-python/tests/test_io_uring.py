@@ -1,7 +1,11 @@
 import os
 import unittest
 import tempfile
-import torch
+import pytest
+try:
+    import torch
+except ImportError:
+    pytest.skip("torch extra not available", allow_module_level=True)
 import nra
 from nra_datasets.pytorch import NRAMapDataset, NRAIterableDataset
 

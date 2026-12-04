@@ -14,9 +14,7 @@ pub fn transpose_f32(floats: &[f32]) -> Vec<u8> {
     let mut transposed = vec![0u8; n * 4];
 
     // Safe cast f32 slice to u8 slice to avoid allocations
-    let raw_bytes = unsafe {
-        slice::from_raw_parts(floats.as_ptr() as *const u8, n * 4)
-    };
+    let raw_bytes = unsafe { slice::from_raw_parts(floats.as_ptr() as *const u8, n * 4) };
 
     // Group bytes: Byte 0, Byte 1, Byte 2, Byte 3 of each f32 respectively
     // This physically separates mantissas, exponents, and signs into continuous arrays
@@ -42,7 +40,7 @@ pub fn untranspose_f32(transposed: &[u8]) -> Result<Vec<f32>, &'static str> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    if len % 4 != 0 {
+    if !len.is_multiple_of(4) {
         return Err("Transposed buffer size must be a multiple of 4 bytes");
     }
 
@@ -50,9 +48,7 @@ pub fn untranspose_f32(transposed: &[u8]) -> Result<Vec<f32>, &'static str> {
     let mut floats = vec![0.0f32; n];
 
     // Safe cast f32 destination buffer to u8 slice for direct zero-copy write
-    let raw_dest = unsafe {
-        slice::from_raw_parts_mut(floats.as_mut_ptr() as *mut u8, len)
-    };
+    let raw_dest = unsafe { slice::from_raw_parts_mut(floats.as_mut_ptr() as *mut u8, len) };
 
     let s0 = &transposed[0..n];
     let s1 = &transposed[n..n * 2];
@@ -77,7 +73,7 @@ pub fn untranspose_f32_into(transposed: &[u8], out: &mut [u8]) -> Result<(), &'s
     if len == 0 {
         return Ok(());
     }
-    if len % 4 != 0 {
+    if !len.is_multiple_of(4) {
         return Err("Transposed buffer size must be a multiple of 4 bytes");
     }
     if out.len() < len {
@@ -101,17 +97,26 @@ pub fn untranspose_f32_into(transposed: &[u8], out: &mut [u8]) -> Result<(), &'s
     Ok(())
 }
 
+/// Расширения float-embedding-файлов: writer хэширует/чанкует их транспонированное
+/// представление, reader возвращает сырые f32-байты.
+pub fn is_embedding_id(id: &str) -> bool {
+    id.ends_with(".f32") || id.ends_with(".emb") || id.ends_with(".embeddings")
+}
+
 /// Transposes raw bytes representing f32 embeddings if the ID ends with float embedding extensions.
 pub fn transpose_bytes_if_embedding(id: &str, data: &[u8]) -> Option<Vec<u8>> {
-    let is_float_embedding = id.ends_with(".f32") || id.ends_with(".emb") || id.ends_with(".embeddings");
-    if is_float_embedding && data.len() % 4 == 0 && data.len() > 0 {
+    if is_embedding_id(id) && data.len().is_multiple_of(4) && !data.is_empty() {
         let alignment = (data.as_ptr() as usize) % std::mem::align_of::<f32>();
         let floats = if alignment == 0 {
             unsafe { slice::from_raw_parts(data.as_ptr() as *const f32, data.len() / 4) }
         } else {
             let mut aligned = vec![0.0f32; data.len() / 4];
             unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), aligned.as_mut_ptr() as *mut u8, data.len());
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    aligned.as_mut_ptr() as *mut u8,
+                    data.len(),
+                );
             }
             return Some(transpose_f32(&aligned));
         };
@@ -123,22 +128,22 @@ pub fn transpose_bytes_if_embedding(id: &str, data: &[u8]) -> Option<Vec<u8>> {
 
 /// Untransposes raw bytes representing f32 embeddings if the ID ends with float embedding extensions.
 pub fn untranspose_bytes_if_embedding(id: &str, data: &[u8]) -> Option<Vec<u8>> {
-    let is_float_embedding = id.ends_with(".f32") || id.ends_with(".emb") || id.ends_with(".embeddings");
-    if is_float_embedding && data.len() % 4 == 0 && data.len() > 0 {
-        if let Ok(floats) = untranspose_f32(data) {
-            let raw_bytes = unsafe {
-                slice::from_raw_parts(floats.as_ptr() as *const u8, floats.len() * 4)
-            };
-            return Some(raw_bytes.to_vec());
-        }
+    if is_embedding_id(id)
+        && data.len().is_multiple_of(4)
+        && !data.is_empty()
+        && let Ok(floats) = untranspose_f32(data)
+    {
+        let raw_bytes =
+            unsafe { slice::from_raw_parts(floats.as_ptr() as *const u8, floats.len() * 4) };
+        return Some(raw_bytes.to_vec());
     }
     None
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::needless_range_loop)]
     use super::*;
-    use crate::codec;
 
     #[test]
     fn test_float_transposition_lossless_roundtrip() {
@@ -173,9 +178,8 @@ mod tests {
         }
 
         // Raw bytes
-        let raw_bytes = unsafe {
-            slice::from_raw_parts(floats.as_ptr() as *const u8, floats.len() * 4)
-        };
+        let raw_bytes =
+            unsafe { slice::from_raw_parts(floats.as_ptr() as *const u8, floats.len() * 4) };
 
         // Transposed bytes
         let transposed = transpose_f32(&floats);
@@ -191,21 +195,26 @@ mod tests {
         println!("   Original size:    {} bytes", floats.len() * 4);
         println!("   Zstd Raw size:    {} bytes", raw_size);
         println!("   Zstd Transposed:  {} bytes", transposed_size);
-        
+
         let savings = (1.0 - transposed_size as f64 / raw_size as f64) * 100.0;
         println!("   Storage savings:  {:.2}%", savings);
 
         // Verify that transposed compression is significantly smaller
-        assert!(transposed_size < raw_size, "Transposed block should be smaller than raw block");
+        assert!(
+            transposed_size < raw_size,
+            "Transposed block should be smaller than raw block"
+        );
     }
 
     #[test]
-    fn test_float_transposition_writer_reader_integration() {
-        use crate::beta_writer::BetaWriter;
+    fn test_float_transposition_writer_reader_integration() -> Result<(), Box<dyn std::error::Error>>
+    {
         use crate::beta_reader::BetaReader;
+        use crate::beta_writer::BetaWriter;
 
         let rand_val: u32 = rand::random();
-        let archive_path = std::env::temp_dir().join(format!("nra_transposition_integration_{}.nra", rand_val));
+        let archive_path =
+            std::env::temp_dir().join(format!("nra_transposition_integration_{}.nra", rand_val));
 
         // Generate synthetic float embeddings (dimension 512, highly redundant like normalized embeddings)
         let mut original_floats = vec![0.0f32; 1024];
@@ -214,13 +223,16 @@ mod tests {
         }
 
         let raw_bytes = unsafe {
-            std::slice::from_raw_parts(original_floats.as_ptr() as *const u8, original_floats.len() * 4)
+            std::slice::from_raw_parts(
+                original_floats.as_ptr() as *const u8,
+                original_floats.len() * 4,
+            )
         };
 
         // Write
         let mut writer = BetaWriter::new();
         writer.set_name("Transposed Embeddings Archive");
-        writer.add_file("embeddings_1.emb", raw_bytes);
+        writer.add_file("embeddings_1.emb", raw_bytes)?;
         writer.save(&archive_path).unwrap();
 
         // Read
@@ -230,7 +242,10 @@ mod tests {
         // Verify lossless roundtrip
         assert_eq!(recovered_bytes.len(), raw_bytes.len());
         let recovered_floats = unsafe {
-            std::slice::from_raw_parts(recovered_bytes.as_ptr() as *const f32, recovered_bytes.len() / 4)
+            std::slice::from_raw_parts(
+                recovered_bytes.as_ptr() as *const f32,
+                recovered_bytes.len() / 4,
+            )
         };
         for i in 0..original_floats.len() {
             assert_eq!(original_floats[i].to_bits(), recovered_floats[i].to_bits());
@@ -238,10 +253,13 @@ mod tests {
 
         // Test read_file_into
         let mut out_buffer = vec![0u8; raw_bytes.len()];
-        let bytes_copied = reader.read_file_into("embeddings_1.emb", &mut out_buffer).unwrap();
+        let bytes_copied = reader
+            .read_file_into("embeddings_1.emb", &mut out_buffer)
+            .unwrap();
         assert_eq!(bytes_copied, raw_bytes.len());
         assert_eq!(out_buffer, raw_bytes);
 
         std::fs::remove_file(&archive_path).ok();
+        Ok(())
     }
 }

@@ -8,7 +8,10 @@ and execution of ThreadPoolExecutor tasks.
 import os
 import sys
 import pytest
-import torch
+try:
+    import torch
+except ImportError:
+    pytest.skip("torch extra not available", allow_module_level=True)
 from torch.utils.data import DataLoader, SequentialSampler
 
 # Ensure nra-python modules are on path

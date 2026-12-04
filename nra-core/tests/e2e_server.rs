@@ -1,6 +1,5 @@
 use nra_core::{beta_reader::BetaReader, beta_writer::BetaWriter, stream_writer::StreamBetaWriter};
 
-
 #[test]
 fn test_stream_writer_full_pipeline() {
     // 1. Generate 50 test files (text + binary)
@@ -36,7 +35,9 @@ fn test_stream_writer_full_pipeline() {
 
     // 5. Check exact byte match
     for (name, expected) in &files {
-        let actual = reader.read_file(name).unwrap_or_else(|_| panic!("Failed to read {}", name));
+        let actual = reader
+            .read_file(name)
+            .unwrap_or_else(|_| panic!("Failed to read {}", name));
         assert_eq!(&actual, expected, "Data mismatch for file {}", name);
     }
 }
@@ -57,13 +58,15 @@ fn test_dictionary_full_pipeline() {
     let tmp = tempfile::NamedTempFile::new().expect("Failed to create temp file");
 
     let mut writer = BetaWriter::new();
-    
+
     for (name, data) in &files {
-        writer.add_file(name, data);
+        writer.add_file(name, data).expect("Failed to add file");
     }
 
     // Train dictionary on incoming chunks automatically
-    writer.train_dictionary(110 * 1024).expect("Failed to train dictionary");
+    writer
+        .train_dictionary(110 * 1024)
+        .expect("Failed to train dictionary");
     writer.save(tmp.path()).expect("Failed to finalize writer");
 
     // 3. Open with BetaReader
@@ -77,7 +80,13 @@ fn test_dictionary_full_pipeline() {
 
     // 4. Exact byte match verify
     for (name, expected) in &files {
-        let actual = reader.read_file(name).unwrap_or_else(|_| panic!("Failed to read {}", name));
-        assert_eq!(&actual, expected, "Dictionary data mismatch for file {}", name);
+        let actual = reader
+            .read_file(name)
+            .unwrap_or_else(|_| panic!("Failed to read {}", name));
+        assert_eq!(
+            &actual, expected,
+            "Dictionary data mismatch for file {}",
+            name
+        );
     }
 }

@@ -164,11 +164,16 @@ impl NraWriter {
         let compressed_manifest_bytes = Manifest::compress_finalized(&raw_manifest_bytes)?;
         let compressed_manifest_size = compressed_manifest_bytes.len();
 
-        let (manifest_bytes_to_write, actual_manifest_size, padding_len) = if compressed_manifest_size < raw_manifest_size {
-            (compressed_manifest_bytes, compressed_manifest_size, raw_manifest_size - compressed_manifest_size)
-        } else {
-            (raw_manifest_bytes, raw_manifest_size, 0)
-        };
+        let (manifest_bytes_to_write, actual_manifest_size, padding_len) =
+            if compressed_manifest_size < raw_manifest_size {
+                (
+                    compressed_manifest_bytes,
+                    compressed_manifest_size,
+                    raw_manifest_size - compressed_manifest_size,
+                )
+            } else {
+                (raw_manifest_bytes, raw_manifest_size, 0)
+            };
 
         let data_section_offset = HEADER_SIZE as u64 + raw_manifest_size as u64;
 
@@ -336,8 +341,13 @@ mod tests {
 
         // Add 100 files with unique names to make manifest large enough for Zstd compression
         for i in 0..100 {
-            let id = format!("this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt", i);
-            writer.add_file(&id, format!("Content of file {}", i).as_bytes()).unwrap();
+            let id = format!(
+                "this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt",
+                i
+            );
+            writer
+                .add_file(&id, format!("Content of file {}", i).as_bytes())
+                .unwrap();
         }
 
         writer.save(&dir).unwrap();
@@ -347,13 +357,19 @@ mod tests {
         let mut magic = [0u8; 4];
         file.seek(std::io::SeekFrom::Start(32)).unwrap();
         file.read_exact(&mut magic).unwrap();
-        assert_eq!(&magic, b"NRA\x02", "Large manifest must be compressed using Zstd (NRA\\x02)");
+        assert_eq!(
+            &magic, b"NRA\x02",
+            "Large manifest must be compressed using Zstd (NRA\\x02)"
+        );
 
         // Read and verify with NraReader
         let mut reader = NraReader::open(&dir).unwrap();
         assert_eq!(reader.manifest().summary.total_files, 100);
         for i in 0..100 {
-            let id = format!("this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt", i);
+            let id = format!(
+                "this_is_a_fairly_long_filename_to_inflate_manifest_size_{:04}.txt",
+                i
+            );
             let content = reader.read_file(&id).unwrap();
             assert_eq!(content, format!("Content of file {}", i).as_bytes());
         }
@@ -374,15 +390,30 @@ mod tests {
         writer.save(&dir).unwrap();
 
         let mut reader = NraReader::open(&dir).unwrap();
-        
+
         let f1 = reader.get_file_record("file1.bin").unwrap();
         let f2 = reader.get_file_record("file2.bin").unwrap();
         let f3 = reader.get_file_record("file3.bin").unwrap();
 
         // Offsets must be aligned to 4KB (4096)
-        assert_eq!(f1.offset % 4096, 0, "f1 offset must be aligned to 4096: {}", f1.offset);
-        assert_eq!(f2.offset % 4096, 0, "f2 offset must be aligned to 4096: {}", f2.offset);
-        assert_eq!(f3.offset % 4096, 0, "f3 offset must be aligned to 4096: {}", f3.offset);
+        assert_eq!(
+            f1.offset % 4096,
+            0,
+            "f1 offset must be aligned to 4096: {}",
+            f1.offset
+        );
+        assert_eq!(
+            f2.offset % 4096,
+            0,
+            "f2 offset must be aligned to 4096: {}",
+            f2.offset
+        );
+        assert_eq!(
+            f3.offset % 4096,
+            0,
+            "f3 offset must be aligned to 4096: {}",
+            f3.offset
+        );
 
         // Read and verify
         assert_eq!(reader.read_file("file1.bin").unwrap(), vec![0x11; 5000]);

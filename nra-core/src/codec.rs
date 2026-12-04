@@ -63,7 +63,12 @@ pub fn calculate_entropy(data: &[u8]) -> f64 {
 
 /// Compress data with the specified codec. Prepends a 1-byte codec tag.
 /// Compress data with the specified codec. Prepends a 1-byte codec tag.
-pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
+pub fn compress(
+    data: &[u8],
+    codec: Codec,
+    zstd_level: i32,
+    dictionary: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let compressed = match codec {
         Codec::None => data.to_vec(),
         Codec::Zstd => {
@@ -72,7 +77,8 @@ pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&
                 let mut out_bytes = Vec::new();
                 for chunk in data.chunks(SUB_FRAME_SIZE) {
                     let compressed_chunk = if let Some(dict) = dictionary {
-                        let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
+                        let mut encoder =
+                            zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
                         std::io::Write::write_all(&mut encoder, chunk)?;
                         encoder.finish()?
                     } else {
@@ -83,19 +89,22 @@ pub fn compress(data: &[u8], codec: Codec, zstd_level: i32, dictionary: Option<&
                 out_bytes
             } else {
                 if let Some(dict) = dictionary {
-                    let mut encoder = zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
+                    let mut encoder =
+                        zstd::stream::Encoder::with_dictionary(Vec::new(), zstd_level, dict)?;
                     std::io::Write::write_all(&mut encoder, data)?;
                     encoder.finish()?
                 } else {
                     zstd::encode_all(data, zstd_level)?
                 }
             }
-        },
+        }
         Codec::Lz4 => lz4_flex::compress_prepend_size(data).to_vec(),
-        Codec::Dynamic => return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Codec::Dynamic must be resolved to a specific codec before calling compress",
-        )),
+        Codec::Dynamic => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Codec::Dynamic must be resolved to a specific codec before calling compress",
+            ));
+        }
     };
     let mut out = Vec::with_capacity(1 + compressed.len());
     out.push(codec.tag());
@@ -115,14 +124,17 @@ pub fn decompress(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Vec<u8>>
         Ok(Codec::None) => Ok(data[1..].to_vec()),
         Ok(Codec::Zstd) => decompress_zstd_safe(&data[1..], dictionary),
         Ok(Codec::Lz4) => decompress_lz4_safe(&data[1..]),
-        _ => {
-            decompress_zstd_safe(data, dictionary)
-        }
+        _ => decompress_zstd_safe(data, dictionary),
     }
 }
 
 /// Decompress a specific slice from a compressed block, avoiding full decompression if possible.
-pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
+pub fn decompress_slice(
+    data: &[u8],
+    offset: usize,
+    size: usize,
+    dictionary: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     if data.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Empty block"));
     }
@@ -132,14 +144,17 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
             let start = 1 + offset;
             let end = start + size;
             if end > data.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Slice out of bounds",
+                ));
             }
             Ok(data[start..end].to_vec())
         }
         Ok(Codec::Zstd) => {
             const SUB_FRAME_SIZE: usize = 256 * 1024;
             let payload = &data[1..];
-            
+
             // Scan Zstd frame boundaries
             let mut frame_offsets = Vec::new();
             let mut curr = 0;
@@ -159,17 +174,22 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
             if frame_offsets.len() > 1 {
                 let start_frame = offset / SUB_FRAME_SIZE;
                 let end_frame = (offset + size - 1) / SUB_FRAME_SIZE;
-                
+
                 if start_frame < frame_offsets.len() && end_frame < frame_offsets.len() {
                     let mut decompressed_payload = Vec::new();
                     for f in start_frame..=end_frame {
                         let f_start = frame_offsets[f];
-                        let f_end = if f + 1 < frame_offsets.len() { frame_offsets[f + 1] } else { payload.len() };
+                        let f_end = if f + 1 < frame_offsets.len() {
+                            frame_offsets[f + 1]
+                        } else {
+                            payload.len()
+                        };
                         let frame_compressed = &payload[f_start..f_end];
-                        let frame_decompressed = decompress_zstd_safe(frame_compressed, dictionary)?;
+                        let frame_decompressed =
+                            decompress_zstd_safe(frame_compressed, dictionary)?;
                         decompressed_payload.extend_from_slice(&frame_decompressed);
                     }
-                    
+
                     let slice_start = offset - (start_frame * SUB_FRAME_SIZE);
                     let slice_end = slice_start + size;
                     if slice_end <= decompressed_payload.len() {
@@ -177,13 +197,16 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
                     }
                 }
             }
-            
+
             let full = decompress_zstd_safe(payload, dictionary)?;
             let end = offset + size;
             if end <= full.len() {
                 Ok(full[offset..end].to_vec())
             } else {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in fallback"))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Slice out of bounds in fallback",
+                ))
             }
         }
         Ok(Codec::Lz4) => {
@@ -192,7 +215,10 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
             if end <= full.len() {
                 Ok(full[offset..end].to_vec())
             } else {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in LZ4 fallback"))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Slice out of bounds in LZ4 fallback",
+                ))
             }
         }
         _ => {
@@ -201,7 +227,10 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
             if end <= full.len() {
                 Ok(full[offset..end].to_vec())
             } else {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Slice out of bounds in legacy fallback"))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Slice out of bounds in legacy fallback",
+                ))
             }
         }
     }
@@ -209,11 +238,12 @@ pub fn decompress_slice(data: &[u8], offset: usize, size: usize, dictionary: Opt
 
 fn decompress_zstd_safe(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024; // 512 MiB
+    // Единый источник лимитов: limits::MAX_UNCOMPRESSED_BLOCK (F013)
+    let max_out = crate::limits::MAX_UNCOMPRESSED_BLOCK as usize;
 
     let decoder = io::Cursor::new(data);
     let mut output = Vec::new();
-    
+
     // We cannot easily use the same type variable for Decoder because lifetimes differ,
     // so we just branch the entire read loop.
     if let Some(dict) = dictionary {
@@ -224,10 +254,13 @@ fn decompress_zstd_safe(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Ve
             if n == 0 {
                 break;
             }
-            if output.len() + n > MAX_DECOMPRESSED {
+            if output.len() + n > max_out {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Decompressed output exceeds {} MiB safety limit", MAX_DECOMPRESSED / (1024 * 1024)),
+                    format!(
+                        "Decompressed output exceeds {} MiB safety limit",
+                        max_out / (1024 * 1024)
+                    ),
                 ));
             }
             output.extend_from_slice(&buf[..n]);
@@ -240,33 +273,47 @@ fn decompress_zstd_safe(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Ve
             if n == 0 {
                 break;
             }
-            if output.len() + n > MAX_DECOMPRESSED {
+            if output.len() + n > max_out {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Decompressed output exceeds {} MiB safety limit", MAX_DECOMPRESSED / (1024 * 1024)),
+                    format!(
+                        "Decompressed output exceeds {} MiB safety limit",
+                        max_out / (1024 * 1024)
+                    ),
                 ));
             }
             output.extend_from_slice(&buf[..n]);
         }
     }
-    
+
     Ok(output)
 }
 
 fn decompress_lz4_safe(data: &[u8]) -> io::Result<Vec<u8>> {
-    const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024; // 512 MiB
+    // Проверяем size-префикс ДО аллокации: LZ4-бомба с префиксом 0xFFFFFFFF
+    // не должна резервировать гигабайты (F003/F013)
+    let max_out = crate::limits::MAX_UNCOMPRESSED_BLOCK as usize;
+    if data.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "LZ4 block shorter than size prefix",
+        ));
+    }
+    let declared = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if declared > max_out {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LZ4 declared size {declared} exceeds safety limit {max_out}"),
+        ));
+    }
 
+    // decompress_size_prepended аллоцирует ровно по уже проверенному префиксу:
+    // злонамеренно большой размер отвергнут выше, до любой аллокации
     lz4_flex::decompress_size_prepended(data).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("LZ4 decompression failed: {}", e))
-    }).and_then(|out| {
-        if out.len() > MAX_DECOMPRESSED {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LZ4 decompressed output exceeds safety limit",
-            ))
-        } else {
-            Ok(out)
-        }
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LZ4 decompression failed: {}", e),
+        )
     })
 }
 
@@ -315,7 +362,7 @@ mod tests {
     fn test_entropy() {
         let low_entropy = vec![0u8; 100];
         let high_entropy: Vec<u8> = (0..256).map(|i| i as u8).collect();
-        
+
         assert_eq!(calculate_entropy(&low_entropy), 0.0);
         assert!((calculate_entropy(&high_entropy) - 8.0).abs() < 1e-9);
     }

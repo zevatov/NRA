@@ -17,14 +17,17 @@ fn main() {
     let infos = reader.inspect();
     let parse_time = start.elapsed();
 
-    println!("✅ Parsed header in {:?} ({} tensors cached)", parse_time, reader.len());
+    println!(
+        "✅ Parsed header in {:?} ({} tensors cached)",
+        parse_time,
+        reader.len()
+    );
     println!("📊 Tensors:");
 
     for info in &infos {
         println!(
             "  - {}: shape={:?}, dtype={}, offset={}, size={} bytes",
-            info.name, info.shape, info.dtype,
-            info.data_offset.0, info.data_offset.1
+            info.name, info.shape, info.dtype, info.data_offset.0, info.data_offset.1
         );
 
         // Verify O(1) access to raw bytes (no re-parsing)

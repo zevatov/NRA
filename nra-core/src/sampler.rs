@@ -34,6 +34,31 @@ pub enum ShuffleMode {
     },
 }
 
+/// Error returned when distributed sampler arguments are invalid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SamplerError {
+    /// The distributed world must contain at least one worker.
+    InvalidWorldSize,
+    /// The rank must be within the distributed world.
+    InvalidRank,
+    /// Block-window parameters must be positive.
+    InvalidBlockParameters,
+}
+
+impl std::fmt::Display for SamplerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidWorldSize => f.write_str("world_size must be greater than zero"),
+            Self::InvalidRank => f.write_str("rank must be less than world_size"),
+            Self::InvalidBlockParameters => {
+                f.write_str("window_size and files_per_block must be greater than zero")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SamplerError {}
+
 /// A deterministic sampler that produces the same permutation regardless
 /// of the number of workers.
 ///
@@ -51,7 +76,10 @@ impl DeterministicSampler {
 
     /// Create the seeded RNG for a given epoch, consistent across all methods.
     fn create_rng(&self, epoch: u64) -> SplitMix64 {
-        SplitMix64::new(self.seed.wrapping_add(epoch.wrapping_mul(0x9E3779B97F4A7C15)))
+        SplitMix64::new(
+            self.seed
+                .wrapping_add(epoch.wrapping_mul(0x9E3779B97F4A7C15)),
+        )
     }
 
     /// Generate the full permutation for a given epoch.
@@ -86,7 +114,7 @@ impl DeterministicSampler {
                     return (0..total).collect();
                 }
 
-                let block_count = (total + files_per_block - 1) / files_per_block;
+                let block_count = total.div_ceil(*files_per_block);
                 let mut rng = self.create_rng(epoch);
                 let mut result = Vec::with_capacity(total);
 
@@ -128,12 +156,15 @@ impl DeterministicSampler {
     /// * `world_size` - Total number of workers
     ///
     /// Each worker gets a non-overlapping slice. No sample is processed twice.
-    pub fn shard(&self, epoch: u64, rank: usize, world_size: usize) -> Vec<usize> {
+    pub fn shard(
+        &self,
+        epoch: u64,
+        rank: usize,
+        world_size: usize,
+    ) -> Result<Vec<usize>, SamplerError> {
+        self.validate_shard_args(rank, world_size)?;
         let perm = self.permutation(epoch);
-        perm.into_iter()
-            .skip(rank)
-            .step_by(world_size)
-            .collect()
+        Ok(perm.into_iter().skip(rank).step_by(world_size).collect())
     }
 
     /// Get the shard of indices using block-window shuffle for distributed
@@ -145,16 +176,27 @@ impl DeterministicSampler {
         world_size: usize,
         window_size: usize,
         files_per_block: usize,
-    ) -> Vec<usize> {
+    ) -> Result<Vec<usize>, SamplerError> {
+        self.validate_shard_args(rank, world_size)?;
+        if window_size == 0 || files_per_block == 0 {
+            return Err(SamplerError::InvalidBlockParameters);
+        }
         let mode = ShuffleMode::BlockWindow {
             window_size,
             files_per_block,
         };
         let perm = self.permutation_with_mode(epoch, &mode);
-        perm.into_iter()
-            .skip(rank)
-            .step_by(world_size)
-            .collect()
+        Ok(perm.into_iter().skip(rank).step_by(world_size).collect())
+    }
+
+    fn validate_shard_args(&self, rank: usize, world_size: usize) -> Result<(), SamplerError> {
+        if world_size == 0 {
+            return Err(SamplerError::InvalidWorldSize);
+        }
+        if rank >= world_size {
+            return Err(SamplerError::InvalidRank);
+        }
+        Ok(())
     }
 }
 
@@ -192,14 +234,27 @@ pub struct DataLoaderCheckpoint {
 }
 
 impl DataLoaderCheckpoint {
-    pub fn new(seed: u64, dataset_size: usize, epoch: u64, batch_index: u64, world_size: usize, rank: usize) -> Self {
-        Self { epoch, batch_index, seed, dataset_size, world_size, rank }
+    pub fn new(
+        seed: u64,
+        dataset_size: usize,
+        epoch: u64,
+        batch_index: u64,
+        world_size: usize,
+        rank: usize,
+    ) -> Self {
+        Self {
+            epoch,
+            batch_index,
+            seed,
+            dataset_size,
+            world_size,
+            rank,
+        }
     }
 
     /// Serialize to JSON bytes.
     pub fn save(&self) -> Result<Vec<u8>, std::io::Error> {
-        serde_json::to_vec_pretty(self)
-            .map_err(std::io::Error::other)
+        serde_json::to_vec_pretty(self).map_err(std::io::Error::other)
     }
 
     /// Deserialize from JSON bytes.
@@ -209,11 +264,11 @@ impl DataLoaderCheckpoint {
     }
 
     /// Get the remaining indices for this worker, skipping already-processed batches.
-    pub fn remaining_indices(&self, batch_size: usize) -> Vec<usize> {
+    pub fn remaining_indices(&self, batch_size: usize) -> Result<Vec<usize>, SamplerError> {
         let sampler = DeterministicSampler::new(self.seed, self.dataset_size);
-        let shard = sampler.shard(self.epoch, self.rank, self.world_size);
+        let shard = sampler.shard(self.epoch, self.rank, self.world_size)?;
         let skip = (self.batch_index as usize) * batch_size;
-        shard.into_iter().skip(skip).collect()
+        Ok(shard.into_iter().skip(skip).collect())
     }
 }
 
@@ -234,7 +289,10 @@ mod tests {
         let s = DeterministicSampler::new(42, 1000);
         let p0 = s.permutation(0);
         let p1 = s.permutation(1);
-        assert_ne!(p0, p1, "Different epochs should produce different permutations");
+        assert_ne!(
+            p0, p1,
+            "Different epochs should produce different permutations"
+        );
     }
 
     #[test]
@@ -243,11 +301,38 @@ mod tests {
         let world_size = 4;
         let mut all: Vec<usize> = Vec::new();
         for rank in 0..world_size {
-            all.extend(s.shard(0, rank, world_size));
+            all.extend(s.shard(0, rank, world_size).unwrap());
         }
         all.sort();
         let expected: Vec<usize> = (0..100).collect();
-        assert_eq!(all, expected, "All shards combined must cover every index exactly once");
+        assert_eq!(
+            all, expected,
+            "All shards combined must cover every index exactly once"
+        );
+    }
+
+    #[test]
+    fn invalid_shard_arguments_return_errors() {
+        let sampler = DeterministicSampler::new(42, 1);
+        assert_eq!(sampler.shard(0, 0, 0), Err(SamplerError::InvalidWorldSize));
+        assert_eq!(sampler.shard(0, 1, 1), Err(SamplerError::InvalidRank));
+        assert_eq!(
+            sampler.shard_block_window(0, 0, 1, 0, 1),
+            Err(SamplerError::InvalidBlockParameters)
+        );
+        assert_eq!(
+            sampler.shard_block_window(0, 0, 1, 1, 0),
+            Err(SamplerError::InvalidBlockParameters)
+        );
+    }
+
+    #[test]
+    fn checkpoint_invalid_shard_arguments_return_errors() {
+        let checkpoint = DataLoaderCheckpoint::new(42, 1, 0, 0, 0, 0);
+        assert_eq!(
+            checkpoint.remaining_indices(1),
+            Err(SamplerError::InvalidWorldSize)
+        );
     }
 
     #[test]
@@ -263,8 +348,12 @@ mod tests {
     #[test]
     fn resumption_skips_processed() {
         let ckpt = DataLoaderCheckpoint::new(42, 100, 0, 5, 1, 0);
-        let remaining = ckpt.remaining_indices(10); // 5 batches of 10 = 50 processed
-        assert_eq!(remaining.len(), 50, "Should have 50 remaining after skipping 50");
+        let remaining = ckpt.remaining_indices(10).unwrap(); // 5 batches of 10 = 50 processed
+        assert_eq!(
+            remaining.len(),
+            50,
+            "Should have 50 remaining after skipping 50"
+        );
     }
 
     // ==================== Block-Window Shuffle Tests ====================
@@ -294,7 +383,10 @@ mod tests {
         let mut sorted = perm.clone();
         sorted.sort();
         let expected: Vec<usize> = (0..1000).collect();
-        assert_eq!(sorted, expected, "Permutation must contain every index exactly once");
+        assert_eq!(
+            sorted, expected,
+            "Permutation must contain every index exactly once"
+        );
     }
 
     #[test]
@@ -333,7 +425,10 @@ mod tests {
             files_per_block: 50,
         };
         let block_win = s.permutation_with_mode(0, &mode);
-        assert_ne!(global, block_win, "Block-window should differ from global shuffle");
+        assert_ne!(
+            global, block_win,
+            "Block-window should differ from global shuffle"
+        );
     }
 
     #[test]
@@ -345,7 +440,10 @@ mod tests {
         };
         let p0 = s.permutation_with_mode(0, &mode);
         let p1 = s.permutation_with_mode(1, &mode);
-        assert_ne!(p0, p1, "Different epochs should produce different block-window permutations");
+        assert_ne!(
+            p0, p1,
+            "Different epochs should produce different block-window permutations"
+        );
     }
 
     #[test]
@@ -362,7 +460,10 @@ mod tests {
         let mut sorted = perm;
         sorted.sort();
         let expected: Vec<usize> = (0..107).collect();
-        assert_eq!(sorted, expected, "Uneven tail must still produce complete permutation");
+        assert_eq!(
+            sorted, expected,
+            "Uneven tail must still produce complete permutation"
+        );
     }
 
     #[test]
@@ -371,11 +472,13 @@ mod tests {
         let world_size = 4;
         let mut all: Vec<usize> = Vec::new();
         for rank in 0..world_size {
-            all.extend(s.shard_block_window(0, rank, world_size, 4, 10));
+            all.extend(s.shard_block_window(0, rank, world_size, 4, 10).unwrap());
         }
         all.sort();
         let expected: Vec<usize> = (0..100).collect();
-        assert_eq!(all, expected, "All shards with block_window must cover every index exactly once");
+        assert_eq!(
+            all, expected,
+            "All shards with block_window must cover every index exactly once"
+        );
     }
 }
-

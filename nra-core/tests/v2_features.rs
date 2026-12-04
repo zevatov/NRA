@@ -1,5 +1,5 @@
-use nra_core::{EbpfPrefetcher, decompress_batch_gpu, NraUrl, BloomManifest, Landmark};
-use ed25519_dalek::{SigningKey, Signer};
+use ed25519_dalek::{Signer, SigningKey};
+use nra_core::{BloomManifest, EbpfPrefetcher, Landmark, NraUrl, decompress_batch_gpu};
 
 #[test]
 fn test_ebpf_prefetcher_fallback() {
@@ -17,12 +17,12 @@ fn test_ebpf_prefetcher_fallback() {
 fn test_gpu_decompression_fallback() {
     let key = [0x55u8; 32];
     let data = b"This is a block of data that will be compressed and encrypted and then decompressed on GPU/CPU.";
-    
+
     // Compress the block
     let compressed = nra_core::codec::compress(data, nra_core::Codec::Zstd, 3, None).unwrap();
-    
+
     // Encrypt the compressed block
-    let encrypted = nra_core::encrypt_block(&compressed, &key).unwrap();
+    let encrypted = nra_core::encrypt_block(&compressed, &key, &[]).unwrap();
     let compressed_sizes = vec![encrypted.len()];
     let compressed_ptrs = vec![encrypted.as_ptr()];
 
@@ -37,6 +37,7 @@ fn test_gpu_decompression_fallback() {
         &decompressed_ptrs,
         &max_decompressed_sizes,
         Some(&key),
+        &[],
     );
 
     assert!(res.is_ok());
@@ -73,15 +74,13 @@ fn test_bloom_manifest_and_signatures() {
     let dataset_hash = "test-dataset-123456";
     let bloom_bits = vec![0xFFu8; 32]; // all bits set
     let num_hashes: usize = 3;
-    
-    let landmarks = vec![
-        Landmark {
-            offset: 100,
-            compressed_size: 200,
-            uncompressed_size: 400,
-            crc32: 0x12345678,
-        }
-    ];
+
+    let landmarks = vec![Landmark {
+        offset: 100,
+        compressed_size: 200,
+        uncompressed_size: 400,
+        crc32: 0x12345678,
+    }];
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(dataset_hash.as_bytes());
@@ -94,7 +93,7 @@ fn test_bloom_manifest_and_signatures() {
         hasher.update(&l.crc32.to_le_bytes());
     }
     let msg = hasher.finalize();
-    
+
     let sig = signing_key.sign(msg.as_bytes());
     let sig_bytes = sig.to_vec();
 

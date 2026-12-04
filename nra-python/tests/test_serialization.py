@@ -28,7 +28,10 @@ except ImportError:
     mock_nra_module()
     import nra
 
-import torch
+try:
+    import torch
+except ImportError:
+    pytest.skip("torch extra not available", allow_module_level=True)
 from nra_datasets.pytorch import NRAMapDataset, NRAIterableDataset
 
 

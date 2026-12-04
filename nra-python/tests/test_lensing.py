@@ -2,7 +2,12 @@ import os
 import unittest
 import tempfile
 import json
-import numpy as np
+import pytest
+try:
+    import numpy as np
+    import torch  # noqa: F401
+except ImportError:
+    pytest.skip("numpy/torch extras not available", allow_module_level=True)
 import nra
 from nra_datasets.pytorch import NRAMapDataset, NRAIterableDataset, NRACloudDataset
 from nra_datasets.lensing import GravitationalLensingSorter, sort_manifest_lensing_json

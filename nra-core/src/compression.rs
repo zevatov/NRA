@@ -5,9 +5,8 @@ pub fn compress_zstd(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
 }
 
 pub fn decompress_zstd(data: &[u8]) -> io::Result<Vec<u8>> {
-    // Safety: cap decompressed output to prevent zip-bomb attacks.
-    // In Chunked mode, a malicious 10 MB compressed block could expand to 100 GB.
-    const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024; // 512 MiB
+    // Единый лимит из limits.rs — защита от zip-бомб во всех путях (F013)
+    let max_out = crate::limits::MAX_UNCOMPRESSED_BLOCK as usize;
 
     let mut decoder = io::Cursor::new(data);
     let mut output = Vec::new();
@@ -20,12 +19,12 @@ pub fn decompress_zstd(data: &[u8]) -> io::Result<Vec<u8>> {
         if n == 0 {
             break;
         }
-        if output.len() + n > MAX_DECOMPRESSED {
+        if output.len() + n > max_out {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "Decompressed output exceeds {} MiB safety limit (zip-bomb protection)",
-                    MAX_DECOMPRESSED / (1024 * 1024)
+                    max_out / (1024 * 1024)
                 ),
             ));
         }

@@ -54,7 +54,8 @@ impl Metrics {
     }
 
     pub fn record_bytes_written(&self, bytes: usize) {
-        self.bytes_written.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.bytes_written
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     pub fn record_rtt(&self, rtt: u64) {
@@ -88,7 +89,11 @@ impl Metrics {
             bytes_streamed: self.bytes_streamed.load(Ordering::Relaxed),
             cache_hits: hits,
             cache_misses: misses,
-            cache_hit_rate: if total > 0 { hits as f64 / total as f64 } else { 0.0 },
+            cache_hit_rate: if total > 0 {
+                hits as f64 / total as f64
+            } else {
+                0.0
+            },
             blocks_decompressed: self.blocks_decompressed.load(Ordering::Relaxed),
             files_read: self.files_read.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),

@@ -48,7 +48,8 @@ impl Serialize for FileRecord {
             self.crc32,
             self.compression,
             &self.vectors,
-        ).serialize(serializer)
+        )
+            .serialize(serializer)
     }
 }
 
@@ -70,21 +71,29 @@ impl<'de> Deserialize<'de> for FileRecord {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let id = seq.next_element()?
+                let id = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let offset = seq.next_element()?
+                let offset = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let inner_offset = seq.next_element()?
+                let inner_offset = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                let compressed_size = seq.next_element()?
+                let compressed_size = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
-                let original_size = seq.next_element()?
+                let original_size = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-                let crc32 = seq.next_element()?
+                let crc32 = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
-                let compression = seq.next_element()?
+                let compression = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
-                let vectors = seq.next_element()?
+                let vectors = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
 
                 Ok(FileRecord {
@@ -116,7 +125,8 @@ impl<'de> Deserialize<'de> for FileRecord {
                     #[serde(default)]
                     vectors: Vec<FileVector>,
                 }
-                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let helper =
+                    Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
                 Ok(FileRecord {
                     id: helper.id,
                     offset: helper.offset,
@@ -223,8 +233,10 @@ macro_rules! impl_manifest_serde {
             /// from the stabilization size, but that's OK because the header stores
             /// the actual manifest byte count.
             pub fn compress_finalized(raw_bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-                debug_assert!(raw_bytes.starts_with(MANIFEST_MAGIC_V1),
-                    "compress_finalized expects NRA\\x01 input");
+                debug_assert!(
+                    raw_bytes.starts_with(MANIFEST_MAGIC_V1),
+                    "compress_finalized expects NRA\\x01 input"
+                );
 
                 // Strip NRA\x01 header, compress the raw MsgPack
                 let compressed = zstd::encode_all(&raw_bytes[4..], 3)?;
@@ -250,13 +262,32 @@ macro_rules! impl_manifest_serde {
             /// 2. `NRA\x01` — Raw MsgPack (v4.5-v1.4)
             /// 3. `{`       — Legacy JSON (v1-v4.0)
             pub fn deserialize(data: &[u8]) -> Result<Self, std::io::Error> {
+                use std::io::Read;
                 if data.starts_with(MANIFEST_MAGIC_V2) {
-                    // v1.5+: Zstd-compressed MsgPack
-                    let decompressed = zstd::decode_all(&data[4..])
-                        .map_err(|e| std::io::Error::new(
+                    // v1.5+: Zstd-compressed MsgPack.
+                    // Потоковая распаковка с жёстким лимитом: zstd-бомба в 32 КБ
+                    // не должна разворачиваться в гигабайты до ошибки парсинга (F004).
+                    use crate::limits::MAX_MANIFEST_DECOMPRESSED;
+                    let decoder = zstd::stream::Decoder::new(&data[4..])?;
+                    // +1 байт: чтобы отличить ровно-лимитный манифест от переполнения
+                    let mut limited = decoder.take(MAX_MANIFEST_DECOMPRESSED + 1);
+                    let mut decompressed = Vec::new();
+                    limited
+                        .read_to_end(&mut decompressed)
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("Zstd manifest decompression failed: {}", e),
+                            )
+                        })?;
+                    if decompressed.len() as u64 > MAX_MANIFEST_DECOMPRESSED {
+                        return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            format!("Zstd manifest decompression failed: {}", e),
-                        ))?;
+                            format!(
+                                "decompressed manifest exceeds MAX_MANIFEST_DECOMPRESSED ({MAX_MANIFEST_DECOMPRESSED} bytes)"
+                            ),
+                        ));
+                    }
                     rmp_serde::from_slice(&decompressed)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
                 } else if data.starts_with(MANIFEST_MAGIC_V1) {
@@ -275,7 +306,7 @@ macro_rules! impl_manifest_serde {
                 }
             }
         }
-    }
+    };
 }
 
 impl Manifest {
@@ -327,7 +358,8 @@ impl Serialize for BetaChunkRecord {
             self.original_size,
             self.inner_offset,
             self.crc32,
-        ).serialize(serializer)
+        )
+            .serialize(serializer)
     }
 }
 
@@ -349,17 +381,23 @@ impl<'de> Deserialize<'de> for BetaChunkRecord {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let hash = seq.next_element()?
+                let hash = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let offset = seq.next_element()?
+                let offset = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let compressed_size = seq.next_element()?
+                let compressed_size = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                let original_size = seq.next_element()?
+                let original_size = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
-                let inner_offset = seq.next_element()?
+                let inner_offset = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-                let crc32 = seq.next_element()?
+                let crc32 = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
 
                 Ok(BetaChunkRecord {
@@ -386,7 +424,8 @@ impl<'de> Deserialize<'de> for BetaChunkRecord {
                     inner_offset: u64,
                     crc32: u32,
                 }
-                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let helper =
+                    Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
                 Ok(BetaChunkRecord {
                     hash: helper.hash,
                     offset: helper.offset,
@@ -418,11 +457,7 @@ impl Serialize for BetaFileRecord {
     where
         S: serde::Serializer,
     {
-        (
-            &self.id,
-            self.original_size,
-            &self.chunks,
-        ).serialize(serializer)
+        (&self.id, self.original_size, &self.chunks).serialize(serializer)
     }
 }
 
@@ -444,11 +479,14 @@ impl<'de> Deserialize<'de> for BetaFileRecord {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let id = seq.next_element()?
+                let id = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let original_size = seq.next_element()?
+                let original_size = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let chunks = seq.next_element()?
+                let chunks = seq
+                    .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
 
                 Ok(BetaFileRecord {
@@ -468,7 +506,8 @@ impl<'de> Deserialize<'de> for BetaFileRecord {
                     original_size: u64,
                     chunks: Vec<[u8; 32]>,
                 }
-                let helper = Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let helper =
+                    Helper::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
                 Ok(BetaFileRecord {
                     id: helper.id,
                     original_size: helper.original_size,
@@ -527,6 +566,9 @@ pub struct BetaSummary {
     pub total_stored_bytes: u64,
     #[serde(default)]
     pub encrypted: bool,
+    /// 0 = legacy empty AAD; 1 = AAD v1 (`NRA1||uuid||offset`).
+    #[serde(default)]
+    pub crypto_version: u8,
 }
 
 impl Default for BetaManifest {
@@ -547,6 +589,7 @@ impl BetaManifest {
                 total_original_bytes: 0,
                 total_stored_bytes: 0,
                 encrypted: false,
+                crypto_version: 0,
             },
             chunk_table: Vec::new(),
             files: Vec::new(),
@@ -609,7 +652,7 @@ impl FlatManifest {
         buf.extend_from_slice(&self.uuid);
         // 4. Padding for header to be exactly 64 bytes
         buf.extend_from_slice(&[0u8; 16]);
-        
+
         // 5. Header Bloom Filter (8KB / 65536 bits)
         let mut bloom_filter = vec![0u8; 8192];
         for rec in &self.records {
@@ -625,19 +668,16 @@ impl FlatManifest {
             }
         }
         buf.extend_from_slice(&bloom_filter);
-        
+
         // 6. Records (each is 64 bytes aligned)
         let records_bytes = unsafe {
-            std::slice::from_raw_parts(
-                self.records.as_ptr() as *const u8,
-                self.records.len() * 64,
-            )
+            std::slice::from_raw_parts(self.records.as_ptr() as *const u8, self.records.len() * 64)
         };
         buf.extend_from_slice(records_bytes);
-        
+
         // 7. String table
         buf.extend_from_slice(&self.string_table);
-        
+
         buf
     }
 
@@ -654,44 +694,90 @@ impl FlatManifest {
     }
 
     pub fn deserialize(buf: &[u8]) -> Result<Self, std::io::Error> {
+        use crate::limits::{self, MAX_MANIFEST_BYTES, MAX_PATH};
+
+        if buf.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest exceeds MAX_MANIFEST_BYTES",
+            ));
+        }
         if buf.len() < 48 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Flat manifest too short"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest too short",
+            ));
         }
         let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
         let is_v3 = buf.starts_with(MANIFEST_MAGIC_V3);
         if !is_v3 && !is_v4 && !is_v5 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid flat manifest magic"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid flat manifest magic",
+            ));
         }
-        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+        let header_offset: usize = if is_v5 {
+            8256
+        } else if is_v4 {
+            64
+        } else {
+            48
+        };
         let record_size = if is_v4 || is_v5 { 64 } else { 72 };
 
-        let total_files = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let total_chunks = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        let total_original_bytes = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-        let total_stored_bytes = u64::from_le_bytes(buf[20..28].try_into().unwrap());
-        let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
-        let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&buf[32..48]);
-        
-        if buf.len() < header_offset + records_size {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Flat manifest truncated"));
+        let total_files = limits::read_u32_le(buf, 4)?;
+        let total_chunks = limits::read_u32_le(buf, 8)?;
+        let total_original_bytes = limits::read_u64_le(buf, 12)?;
+        let total_stored_bytes = limits::read_u64_le(buf, 20)?;
+        let records_size = limits::read_u32_le(buf, 28)? as usize;
+        if records_size as u64 > MAX_MANIFEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest records_size exceeds MAX_MANIFEST_BYTES",
+            ));
         }
-        
+        let uuid = limits::read_array::<16>(buf, 32)?;
+
+        let records_end = header_offset.checked_add(records_size).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest records overflow",
+            )
+        })?;
+        if buf.len() < records_end {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest truncated",
+            ));
+        }
+        if record_size == 0 || !records_size.is_multiple_of(record_size) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest records_size is not a multiple of record size",
+            ));
+        }
+
         let num_records = records_size / record_size;
-        let mut records = Vec::with_capacity(num_records);
-        
+        let mut records = Vec::new();
+        records.try_reserve(num_records).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest record count too large to allocate",
+            )
+        })?;
+
         for i in 0..num_records {
             let offset = header_offset + i * record_size;
-            let hash: [u8; 32] = buf[offset..offset + 32].try_into().unwrap();
-            let block_offset = u64::from_le_bytes(buf[offset + 32..offset + 40].try_into().unwrap());
-            let inner_offset = u32::from_le_bytes(buf[offset + 40..offset + 44].try_into().unwrap());
-            let original_size = u32::from_le_bytes(buf[offset + 44..offset + 48].try_into().unwrap());
-            let compressed_size = u32::from_le_bytes(buf[offset + 48..offset + 52].try_into().unwrap());
-            let crc32 = u32::from_le_bytes(buf[offset + 52..offset + 56].try_into().unwrap());
-            let flags = u32::from_le_bytes(buf[offset + 56..offset + 60].try_into().unwrap());
-            let string_offset = u32::from_le_bytes(buf[offset + 60..offset + 64].try_into().unwrap());
-            
+            let hash = limits::read_array::<32>(buf, offset)?;
+            let block_offset = limits::read_u64_le(buf, offset + 32)?;
+            let inner_offset = limits::read_u32_le(buf, offset + 40)?;
+            let original_size = limits::read_u32_le(buf, offset + 44)?;
+            let compressed_size = limits::read_u32_le(buf, offset + 48)?;
+            let crc32 = limits::read_u32_le(buf, offset + 52)?;
+            let flags = limits::read_u32_le(buf, offset + 56)?;
+            let string_offset = limits::read_u32_le(buf, offset + 60)?;
+
             records.push(FlatFileRecord {
                 hash,
                 block_offset,
@@ -703,9 +789,25 @@ impl FlatManifest {
                 string_offset,
             });
         }
-        
-        let string_table = buf[header_offset + records_size..].to_vec();
-        
+
+        let string_table = buf[records_end..].to_vec();
+        if string_table.len() > MAX_MANIFEST_BYTES as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Flat manifest string table exceeds MAX_MANIFEST_BYTES",
+            ));
+        }
+        if string_table.iter().filter(|&&b| b == 0).count() > 0 {
+            for name in string_table.split(|b| *b == 0) {
+                if name.len() > MAX_PATH {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Flat manifest path exceeds MAX_PATH",
+                    ));
+                }
+            }
+        }
+
         Ok(Self {
             total_files,
             total_chunks,
@@ -724,7 +826,7 @@ impl FlatManifest {
         }
         let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
-        
+
         if is_v5 {
             if buf.len() < 8256 {
                 return None;
@@ -736,13 +838,20 @@ impl FlatManifest {
             let h2 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
             let idx1 = (h1 % 65536) as usize;
             let idx2 = (h2 % 65536) as usize;
-            if (bloom_filter[idx1 / 8] & (1 << (idx1 % 8))) == 0 ||
-               (bloom_filter[idx2 / 8] & (1 << (idx2 % 8))) == 0 {
+            if (bloom_filter[idx1 / 8] & (1 << (idx1 % 8))) == 0
+                || (bloom_filter[idx2 / 8] & (1 << (idx2 % 8))) == 0
+            {
                 return None; // Guaranteed not present!
             }
         }
 
-        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+        let header_offset = if is_v5 {
+            8256
+        } else if is_v4 {
+            64
+        } else {
+            48
+        };
         let record_size = if is_v4 || is_v5 { 64 } else { 72 };
 
         let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
@@ -757,22 +866,49 @@ impl FlatManifest {
         while low < high {
             let mid = (low + high) / 2;
             let record_offset = header_offset + mid * record_size;
-            
+
             // Read string_offset to fetch the file ID
-            let string_offset_bytes = buf[record_offset + 60 .. record_offset + 64].try_into().unwrap();
+            let string_offset_bytes = buf[record_offset + 60..record_offset + 64]
+                .try_into()
+                .unwrap();
             let string_offset = u32::from_le_bytes(string_offset_bytes);
 
             if let Some(name) = Self::get_string_raw(buf, string_offset) {
                 match name.cmp(file_id) {
                     std::cmp::Ordering::Equal => {
-                        let hash: [u8; 32] = buf[record_offset..record_offset+32].try_into().unwrap();
-                        let block_offset = u64::from_le_bytes(buf[record_offset+32..record_offset+40].try_into().unwrap());
-                        let inner_offset = u32::from_le_bytes(buf[record_offset+40..record_offset+44].try_into().unwrap());
-                        let original_size = u32::from_le_bytes(buf[record_offset+44..record_offset+48].try_into().unwrap());
-                        let compressed_size = u32::from_le_bytes(buf[record_offset+48..record_offset+52].try_into().unwrap());
-                        let crc32 = u32::from_le_bytes(buf[record_offset+52..record_offset+56].try_into().unwrap());
-                        let flags = u32::from_le_bytes(buf[record_offset+56..record_offset+60].try_into().unwrap());
-                        
+                        let hash: [u8; 32] =
+                            buf[record_offset..record_offset + 32].try_into().unwrap();
+                        let block_offset = u64::from_le_bytes(
+                            buf[record_offset + 32..record_offset + 40]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let inner_offset = u32::from_le_bytes(
+                            buf[record_offset + 40..record_offset + 44]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let original_size = u32::from_le_bytes(
+                            buf[record_offset + 44..record_offset + 48]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let compressed_size = u32::from_le_bytes(
+                            buf[record_offset + 48..record_offset + 52]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let crc32 = u32::from_le_bytes(
+                            buf[record_offset + 52..record_offset + 56]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let flags = u32::from_le_bytes(
+                            buf[record_offset + 56..record_offset + 60]
+                                .try_into()
+                                .unwrap(),
+                        );
+
                         return Some(FlatFileRecord {
                             hash,
                             block_offset,
@@ -801,7 +937,13 @@ impl FlatManifest {
         }
         let is_v5 = buf.starts_with(MANIFEST_MAGIC_V5);
         let is_v4 = buf.starts_with(MANIFEST_MAGIC_V4);
-        let header_offset = if is_v5 { 8256 } else if is_v4 { 64 } else { 48 };
+        let header_offset = if is_v5 {
+            8256
+        } else if is_v4 {
+            64
+        } else {
+            48
+        };
 
         let records_size = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
         let string_table_start = header_offset + records_size;
@@ -821,11 +963,19 @@ impl FlatManifest {
         manifest.summary.total_original_bytes = self.total_original_bytes;
         manifest.summary.total_stored_bytes = self.total_stored_bytes;
         manifest.uuid = self.uuid;
-        
+
         let mut chunks = HashMap::new();
         let serialized = self.serialize();
-        
+        let mut any_encrypted = false;
+        let mut any_aad_v1 = false;
+
         for r in &self.records {
+            if (r.flags & crate::crypto::FLAG_ENCRYPTED) != 0 {
+                any_encrypted = true;
+            }
+            if (r.flags & crate::crypto::FLAG_AAD_V1) != 0 {
+                any_aad_v1 = true;
+            }
             let chunk = BetaChunkRecord {
                 hash: r.hash,
                 offset: r.block_offset,
@@ -835,7 +985,7 @@ impl FlatManifest {
                 crc32: r.crc32,
             };
             chunks.insert(r.hash, chunk);
-            
+
             if let Some(file_id) = Self::get_string_raw(&serialized, r.string_offset) {
                 manifest.files.push(BetaFileRecord {
                     id: file_id.to_string(),
@@ -844,6 +994,12 @@ impl FlatManifest {
                 });
             }
         }
+        manifest.summary.encrypted = any_encrypted;
+        manifest.summary.crypto_version = if any_aad_v1 {
+            crate::crypto::CRYPTO_VERSION_AAD_V1
+        } else {
+            0
+        };
         manifest.chunk_table = chunks.into_values().collect();
         manifest
     }
@@ -1025,7 +1181,11 @@ mod tests {
 
         let serialized = m.serialize().unwrap();
         // Must start with NRA\x02 (Zstd-compressed)
-        assert_eq!(&serialized[..4], b"NRA\x02", "Default serialize must use NRA\\x02");
+        assert_eq!(
+            &serialized[..4],
+            b"NRA\x02",
+            "Default serialize must use NRA\\x02"
+        );
 
         let deserialized = Manifest::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.summary.name, "Test Dataset");
@@ -1041,7 +1201,11 @@ mod tests {
         m.summary.total_files = 5;
 
         let serialized = m.serialize_uncompressed().unwrap();
-        assert_eq!(&serialized[..4], b"NRA\x01", "Uncompressed must use NRA\\x01");
+        assert_eq!(
+            &serialized[..4],
+            b"NRA\x01",
+            "Uncompressed must use NRA\\x01"
+        );
 
         let deserialized = Manifest::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.summary.total_files, 5);
@@ -1072,7 +1236,11 @@ mod tests {
         let result = Manifest::deserialize(garbage);
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("Unknown manifest format"), "Error: {}", err_msg);
+        assert!(
+            err_msg.contains("Unknown manifest format"),
+            "Error: {}",
+            err_msg
+        );
     }
 
     // ==================== BetaManifest ====================
@@ -1103,11 +1271,13 @@ mod tests {
             m.files.push(BetaFileRecord {
                 id: format!("sample_{:05}.png", i),
                 original_size: 20480,
-                chunks: (i * 5..(i + 1) * 5).map(|c| {
-                    let mut hash = [0u8; 32];
-                    hash[24..32].copy_from_slice(&c.to_be_bytes());
-                    hash
-                }).collect(),
+                chunks: (i * 5..(i + 1) * 5)
+                    .map(|c| {
+                        let mut hash = [0u8; 32];
+                        hash[24..32].copy_from_slice(&c.to_be_bytes());
+                        hash
+                    })
+                    .collect(),
             });
         }
 
@@ -1149,7 +1319,10 @@ mod tests {
 
         let serialized = m.serialize().unwrap();
         let deserialized = BetaManifest::deserialize(&serialized).unwrap();
-        assert_eq!(deserialized.dictionary.as_deref(), Some("base64_encoded_dict_placeholder"));
+        assert_eq!(
+            deserialized.dictionary.as_deref(),
+            Some("base64_encoded_dict_placeholder")
+        );
     }
 
     // ==================== Stress Test: Giant Manifest ====================
@@ -1171,7 +1344,7 @@ mod tests {
         m.summary.total_chunks = num_chunks;
         m.summary.dedup_ratio = 1.8;
         m.summary.total_original_bytes = num_files * 150_000; // ~150 KB avg
-        m.summary.total_stored_bytes = num_chunks * 100_000;  // ~100 KB avg compressed
+        m.summary.total_stored_bytes = num_chunks * 100_000; // ~100 KB avg compressed
         m.summary.encrypted = false;
 
         // Generate chunk table with realistic offsets
@@ -1198,7 +1371,9 @@ mod tests {
             let chunks: Vec<[u8; 32]> = (0..num_file_chunks)
                 .map(|c| {
                     let chunk_idx = (i * 2 + c as u64) % num_chunks;
-                    let val = chunk_idx.wrapping_mul(0x1234567890ABCDEFu64).wrapping_add(chunk_idx);
+                    let val = chunk_idx
+                        .wrapping_mul(0x1234567890ABCDEFu64)
+                        .wrapping_add(chunk_idx);
                     let mut hash = [0u8; 32];
                     hash[0..8].copy_from_slice(&val.to_be_bytes());
                     hash
@@ -1218,7 +1393,11 @@ mod tests {
         let ratio = uncompressed.len() as f64 / compressed.len() as f64;
         eprintln!(
             "Stress test: {} files, {} chunks | Uncompressed: {} bytes | Compressed: {} bytes | Ratio: {:.2}x",
-            num_files, num_chunks, uncompressed.len(), compressed.len(), ratio
+            num_files,
+            num_chunks,
+            uncompressed.len(),
+            compressed.len(),
+            ratio
         );
 
         // Zstd should compress at least 2x on this highly structured data
@@ -1247,19 +1426,24 @@ mod tests {
 
         // Verify last file record
         let last_file = &deserialized.files[num_files as usize - 1];
-        assert_eq!(last_file.id, format!("train/class_{:04}/img_{:06}.jpg", (num_files - 1) % 1000, num_files - 1));
+        assert_eq!(
+            last_file.id,
+            format!(
+                "train/class_{:04}/img_{:06}.jpg",
+                (num_files - 1) % 1000,
+                num_files - 1
+            )
+        );
 
         // Verify CRC32 integrity on random samples
         for i in [0, 100, 5000, 12345, 24999] {
             assert_eq!(
-                deserialized.chunk_table[i].crc32,
-                m.chunk_table[i].crc32,
+                deserialized.chunk_table[i].crc32, m.chunk_table[i].crc32,
                 "CRC32 mismatch at chunk {}",
                 i
             );
             assert_eq!(
-                deserialized.chunk_table[i].inner_offset,
-                m.chunk_table[i].inner_offset,
+                deserialized.chunk_table[i].inner_offset, m.chunk_table[i].inner_offset,
                 "inner_offset mismatch at chunk {}",
                 i
             );
@@ -1340,12 +1524,20 @@ mod tests {
             }
 
             if !changed {
-                eprintln!("Offset convergence achieved in {} iteration(s), raw manifest size: {} bytes", iteration + 1, trial.len());
+                eprintln!(
+                    "Offset convergence achieved in {} iteration(s), raw manifest size: {} bytes",
+                    iteration + 1,
+                    trial.len()
+                );
                 converged = true;
 
                 // Verify raw MsgPack roundtrip
                 let final_raw = manifest.serialize_for_stabilization().unwrap();
-                assert_eq!(final_raw.len(), trial.len(), "Size must remain stable after convergence");
+                assert_eq!(
+                    final_raw.len(),
+                    trial.len(),
+                    "Size must remain stable after convergence"
+                );
 
                 let from_raw = BetaManifest::deserialize(&final_raw).unwrap();
                 assert_eq!(from_raw.chunk_table.len(), num_chunks as usize);
@@ -1361,14 +1553,14 @@ mod tests {
                 // All offsets must match in both formats
                 for (i, record) in from_compressed.chunk_table.iter().enumerate() {
                     assert_eq!(
-                        record.offset,
-                        manifest.chunk_table[i].offset,
+                        record.offset, manifest.chunk_table[i].offset,
                         "Offset mismatch at chunk {} after convergence",
                         i
                     );
                 }
 
-                eprintln!("Zstd compressed size: {} bytes (ratio: {:.2}x)",
+                eprintln!(
+                    "Zstd compressed size: {} bytes (ratio: {:.2}x)",
                     compressed.len(),
                     final_raw.len() as f64 / compressed.len() as f64
                 );
@@ -1376,6 +1568,10 @@ mod tests {
             }
         }
 
-        assert!(converged, "Offset stabilization did NOT converge within {} iterations", max_iterations);
+        assert!(
+            converged,
+            "Offset stabilization did NOT converge within {} iterations",
+            max_iterations
+        );
     }
 }

@@ -4,8 +4,8 @@
 //! using space-efficient variable-length integer encoding (LEB128), while keeping lookup
 //! performance at O(1) via 64-byte cache-line aligned physical seek landmarks every K=128 records.
 
-use std::io;
 use crate::manifest::{FlatFileRecord, FlatManifest};
+use std::io;
 
 /// Serialized magic for Landmarked Varint Manifest: b"NRA\x06"
 pub const MANIFEST_MAGIC_V6: &[u8; 4] = b"NRA\x06";
@@ -47,7 +47,10 @@ pub fn decode_varint_u64(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
     let mut shift = 0;
     loop {
         if *pos >= buf.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Varint truncated"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Varint truncated",
+            ));
         }
         let byte = buf[*pos];
         *pos += 1;
@@ -57,7 +60,10 @@ pub fn decode_varint_u64(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
         }
         shift += 7;
         if shift >= 64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Varint overflow"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint overflow",
+            ));
         }
     }
     Ok(val)
@@ -72,7 +78,10 @@ pub fn encode_varint_u32(val: u32, buf: &mut Vec<u8>) {
 pub fn decode_varint_u32(buf: &[u8], pos: &mut usize) -> io::Result<u32> {
     let val = decode_varint_u64(buf, pos)?;
     if val > u32::MAX as u64 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Varint u32 overflow"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Varint u32 overflow",
+        ));
     }
     Ok(val as u32)
 }
@@ -100,7 +109,10 @@ pub fn serialize_record(rec: &FlatFileRecord, buf: &mut Vec<u8>) {
 /// Deserialize a single file record from LEB128 compact varints.
 pub fn deserialize_record(buf: &[u8], pos: &mut usize) -> io::Result<FlatFileRecord> {
     if *pos + 32 > buf.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Hash field truncated in varint parser"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Hash field truncated in varint parser",
+        ));
     }
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&buf[*pos..*pos + 32]);
@@ -131,7 +143,7 @@ impl VarintManifest {
     pub fn from_flat_manifest(flat: &FlatManifest) -> Self {
         let mut landmarks = Vec::new();
         let mut varint_data = Vec::new();
-        
+
         for (i, rec) in flat.records.iter().enumerate() {
             if i % 128 == 0 {
                 // Record the byte position of the landmark
@@ -153,19 +165,42 @@ impl VarintManifest {
     }
 
     /// Convert the compact VarintManifest back to a conventional FlatManifest.
-    pub fn to_flat_manifest(&self) -> FlatManifest {
-        let mut records = Vec::with_capacity(self.total_files as usize);
+    ///
+    /// Fallible and bounded: `total_files` из заголовка не определяет аллокацию,
+    /// capacity ограничена фактическим размером varint-данных (F002).
+    pub fn to_flat_manifest(&self) -> io::Result<FlatManifest> {
+        // Верхняя граница числа записей: каждая запись ≥ 32 байт хэша,
+        // поэтому записей не больше, чем varint_data.len() / 32 + запас varint-полей.
+        let max_records = self.total_files.min((self.varint_data.len() / 32) as u32) as usize;
+        let mut records = Vec::new();
+        records.try_reserve(max_records).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "varint record count too large to allocate",
+            )
+        })?;
         let mut pos = 0;
-        
-        for _ in 0..self.total_files {
-            if let Ok(rec) = deserialize_record(&self.varint_data, &mut pos) {
-                records.push(rec);
-            } else {
-                break;
+
+        for _ in 0..max_records {
+            match deserialize_record(&self.varint_data, &mut pos) {
+                Ok(rec) => records.push(rec),
+                // Усечённый или битый varint — InvalidData вместо тихой обрезки
+                Err(e) => return Err(e),
             }
         }
 
-        FlatManifest {
+        if (records.len() as u32) != self.total_files && self.total_files != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "varint manifest claims {} files, decoded {}",
+                    self.total_files,
+                    records.len()
+                ),
+            ));
+        }
+
+        Ok(FlatManifest {
             total_files: self.total_files,
             total_chunks: self.total_chunks,
             total_original_bytes: self.total_original_bytes,
@@ -173,7 +208,7 @@ impl VarintManifest {
             records,
             string_table: self.string_table.clone(),
             uuid: self.uuid,
-        }
+        })
     }
 
     /// Serialize the entire VarintManifest into a single contiguous byte slice.
@@ -191,70 +226,126 @@ impl VarintManifest {
         // 4. Landmarks size
         let landmarks_count = self.landmarks.len() as u32;
         buf.extend_from_slice(&landmarks_count.to_le_bytes());
-        
+
         // Align landmarks array to 64-byte boundary to avoid false sharing / misaligned access
         let current_len = buf.len();
         let padding = (64 - (current_len % 64)) % 64;
         buf.extend_from_slice(&vec![0u8; padding]);
-        
+
         for &landmark in &self.landmarks {
             buf.extend_from_slice(&landmark.to_le_bytes());
         }
-        
+
         // 5. Varint data size and Varint data
         let varint_data_size = self.varint_data.len() as u32;
         buf.extend_from_slice(&varint_data_size.to_le_bytes());
         buf.extend_from_slice(&self.varint_data);
-        
+
         // 6. String table
         buf.extend_from_slice(&self.string_table);
-        
+
         buf
     }
 
     /// Deserialize a VarintManifest from a contiguous byte slice.
     pub fn deserialize(buf: &[u8]) -> io::Result<Self> {
+        use crate::limits::{
+            self, MAX_MANIFEST_BYTES, MAX_PATH, MAX_VARINT_DATA, MAX_VARINT_LANDMARKS,
+        };
+
+        if buf.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint manifest exceeds MAX_MANIFEST_BYTES",
+            ));
+        }
         if buf.len() < 52 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Varint manifest truncated"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint manifest truncated",
+            ));
         }
         if !buf.starts_with(MANIFEST_MAGIC_V6) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid varint manifest magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid varint manifest magic",
+            ));
         }
 
-        let total_files = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let total_chunks = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        let total_original_bytes = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-        let total_stored_bytes = u64::from_le_bytes(buf[20..28].try_into().unwrap());
-        
-        let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&buf[28..44]);
-        
-        let landmarks_count = u32::from_le_bytes(buf[44..48].try_into().unwrap()) as usize;
-        
+        let total_files = limits::read_u32_le(buf, 4)?;
+        let total_chunks = limits::read_u32_le(buf, 8)?;
+        let total_original_bytes = limits::read_u64_le(buf, 12)?;
+        let total_stored_bytes = limits::read_u64_le(buf, 20)?;
+        let uuid = limits::read_array::<16>(buf, 28)?;
+        let landmarks_count = limits::read_u32_le(buf, 44)? as usize;
+        if landmarks_count > MAX_VARINT_LANDMARKS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint landmarks_count exceeds MAX_VARINT_LANDMARKS",
+            ));
+        }
+
         // Locate landmarks aligned start
-        let landmarks_start = (48 + 64 - 1) / 64 * 64;
-        let landmarks_end = landmarks_start + landmarks_count * 8;
-        
-        if buf.len() < landmarks_end + 4 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Varint manifest truncated before varint data size"));
+        let landmarks_start: usize = 48_usize.div_ceil(64) * 64;
+        let landmarks_bytes = landmarks_count.checked_mul(8).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Varint landmarks overflow")
+        })?;
+        let landmarks_end = landmarks_start
+            .checked_add(landmarks_bytes)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Varint landmarks overflow")
+            })?;
+
+        if buf.len() < landmarks_end.saturating_add(4) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint manifest truncated before varint data size",
+            ));
         }
 
-        let mut landmarks = Vec::with_capacity(landmarks_count);
+        let mut landmarks = Vec::new();
+        landmarks.try_reserve(landmarks_count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint landmarks_count too large to allocate",
+            )
+        })?;
         for i in 0..landmarks_count {
             let offset = landmarks_start + i * 8;
-            landmarks.push(u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap()));
+            landmarks.push(limits::read_u64_le(buf, offset)?);
         }
 
-        let varint_data_size = u32::from_le_bytes(buf[landmarks_end..landmarks_end + 4].try_into().unwrap()) as usize;
+        let varint_data_size = limits::read_u32_le(buf, landmarks_end)? as usize;
+        if varint_data_size > MAX_VARINT_DATA {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "varint_data_size exceeds MAX_VARINT_DATA",
+            ));
+        }
         let varint_data_start = landmarks_end + 4;
-        let varint_data_end = varint_data_start + varint_data_size;
+        let varint_data_end = varint_data_start
+            .checked_add(varint_data_size)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Varint data size overflow")
+            })?;
 
         if buf.len() < varint_data_end {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Varint manifest truncated in varint data section"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint manifest truncated in varint data section",
+            ));
         }
 
         let varint_data = buf[varint_data_start..varint_data_end].to_vec();
         let string_table = buf[varint_data_end..].to_vec();
+        for name in string_table.split(|b| *b == 0) {
+            if name.len() > MAX_PATH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Varint manifest path exceeds MAX_PATH",
+                ));
+            }
+        }
 
         Ok(Self {
             total_files,
@@ -270,29 +361,60 @@ impl VarintManifest {
 
     /// Fast O(1) + O(K) local look-ahead record seek by index on raw bytes.
     pub fn lookup_raw(buf: &[u8], index: usize) -> io::Result<FlatFileRecord> {
+        use crate::limits::{self, MAX_VARINT_LANDMARKS};
+
         if buf.len() < 52 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Manifest too short"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Manifest too short",
+            ));
         }
         if !buf.starts_with(MANIFEST_MAGIC_V6) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid manifest magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid manifest magic",
+            ));
         }
 
-        let landmarks_count = u32::from_le_bytes(buf[44..48].try_into().unwrap()) as usize;
-        let landmarks_start = (48 + 64 - 1) / 64 * 64;
-        let landmarks_end = landmarks_start + landmarks_count * 8;
+        let landmarks_count = limits::read_u32_le(buf, 44)? as usize;
+        if landmarks_count > MAX_VARINT_LANDMARKS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Varint landmarks_count exceeds MAX_VARINT_LANDMARKS",
+            ));
+        }
+        let landmarks_start: usize = 48_usize.div_ceil(64) * 64;
+        let landmarks_bytes = landmarks_count.checked_mul(8).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Varint landmarks overflow")
+        })?;
+        let landmarks_end = landmarks_start
+            .checked_add(landmarks_bytes)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Varint landmarks overflow")
+            })?;
 
         let landmark_idx = index / 128;
         let local_idx = index % 128;
 
         if landmark_idx >= landmarks_count {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Index out of bounds"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Index out of bounds",
+            ));
         }
 
         let landmark_offset = landmarks_start + landmark_idx * 8;
-        let absolute_varint_offset = u64::from_le_bytes(buf[landmark_offset..landmark_offset + 8].try_into().unwrap()) as usize;
+        let absolute_varint_offset = limits::read_u64_le(buf, landmark_offset)? as usize;
 
         let varint_data_start = landmarks_end + 4;
-        let mut pos = varint_data_start + absolute_varint_offset;
+        let mut pos = varint_data_start
+            .checked_add(absolute_varint_offset)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Varint landmark offset overflow",
+                )
+            })?;
 
         let mut rec = deserialize_record(buf, &mut pos)?;
         for _ in 0..local_idx {
@@ -364,5 +486,38 @@ mod tests {
         assert_eq!(lookup_rec1.block_offset, 12288);
         assert_eq!(lookup_rec1.compressed_size, 12121);
         assert_eq!(lookup_rec1.string_offset, 13);
+    }
+
+    #[test]
+    fn malformed_huge_landmarks_count_errors_without_alloc() {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(MANIFEST_MAGIC_V6);
+        buf[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = VarintManifest::deserialize(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("MAX_VARINT_LANDMARKS"));
+    }
+
+    #[test]
+    fn malformed_truncated_varint_errors() {
+        let mut buf = vec![0u8; 52];
+        buf[0..4].copy_from_slice(MANIFEST_MAGIC_V6);
+        buf[44..48].copy_from_slice(&1u32.to_le_bytes());
+        let err = VarintManifest::deserialize(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn malformed_oversize_varint_data_errors() {
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(MANIFEST_MAGIC_V6);
+        buf[44..48].copy_from_slice(&0u32.to_le_bytes());
+        let landmarks_end = 64;
+        buf[landmarks_end..landmarks_end + 4].copy_from_slice(
+            &((crate::limits::MAX_VARINT_DATA as u32).saturating_add(1)).to_le_bytes(),
+        );
+        let err = VarintManifest::deserialize(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("MAX_VARINT_DATA"));
     }
 }

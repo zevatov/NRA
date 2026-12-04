@@ -22,7 +22,7 @@ pub fn hilbert_xy2d(n: u32, x: u32, y: u32) -> u64 {
         let rx = ((x & s) > 0) as i32;
         let ry = ((y & s) > 0) as i32;
         d += (s as u64) * (s as u64) * (((3 * rx) ^ ry) as u64);
-        
+
         // inline rot:
         if ry == 0 {
             if rx == 1 {
@@ -30,11 +30,9 @@ pub fn hilbert_xy2d(n: u32, x: u32, y: u32) -> u64 {
                 y = s - 1 - y;
             }
             // Swap x and y
-            let t = x;
-            x = y;
-            y = t;
+            std::mem::swap(&mut x, &mut y);
         }
-        
+
         s /= 2;
     }
     d
@@ -43,6 +41,7 @@ pub fn hilbert_xy2d(n: u32, x: u32, y: u32) -> u64 {
 /// High-performance, low-overhead PCA implementation.
 /// Projects N x D embeddings to N x 2 coordinates using SVD Power Iteration.
 /// Scales eigenvalues/eigenvectors to preserve semantic variance.
+#[allow(clippy::needless_range_loop)]
 pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
     let n = data.len();
     if n == 0 {
@@ -72,7 +71,8 @@ pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
     }
 
     // 2. Compute top 2 components of covariance matrix or Gram matrix (whichever is smaller)
-    let top_two = if n < d {
+
+    if n < d {
         // Gram matrix G (N x N)
         let mut g = vec![vec![0.0f32; n]; n];
         for i in 0..n {
@@ -110,7 +110,11 @@ pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
                 g_v1[i] += g[i][j] * v1[j];
             }
         }
-        let lambda1 = v1.iter().zip(g_v1.iter()).map(|(&x, &y)| x * y).sum::<f32>();
+        let lambda1 = v1
+            .iter()
+            .zip(g_v1.iter())
+            .map(|(&x, &y)| x * y)
+            .sum::<f32>();
 
         // Deflate G: G2 = G - lambda1 * v1 * v1^T
         let mut g2 = vec![vec![0.0f32; n]; n];
@@ -145,7 +149,11 @@ pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
                 g2_v2[i] += g2[i][j] * v2[j];
             }
         }
-        let lambda2 = v2.iter().zip(g2_v2.iter()).map(|(&x, &y)| x * y).sum::<f32>();
+        let lambda2 = v2
+            .iter()
+            .zip(g2_v2.iter())
+            .map(|(&x, &y)| x * y)
+            .sum::<f32>();
         let s2 = lambda2.max(0.0).sqrt();
 
         let mut coords = vec![(0.0f32, 0.0f32); n];
@@ -192,7 +200,11 @@ pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
                 c_v1[i] += c[i][j] * v1[j];
             }
         }
-        let lambda1 = v1.iter().zip(c_v1.iter()).map(|(&x, &y)| x * y).sum::<f32>();
+        let lambda1 = v1
+            .iter()
+            .zip(c_v1.iter())
+            .map(|(&x, &y)| x * y)
+            .sum::<f32>();
 
         // Deflate C
         let mut c2 = vec![vec![0.0f32; d]; d];
@@ -232,9 +244,7 @@ pub fn fast_pca_2d(data: &[Vec<f32>]) -> Vec<(f32, f32)> {
             coords[i] = (c1, c2_val);
         }
         coords
-    };
-
-    top_two
+    }
 }
 
 /// Sort file IDs using Gravitational Lensing Hilbert layout.
@@ -277,14 +287,30 @@ pub fn sort_by_lensing(
     let mut max_y = f32::NEG_INFINITY;
 
     for &(x, y) in &coords_2d {
-        if x < min_x { min_x = x; }
-        if x > max_x { max_x = x; }
-        if y < min_y { min_y = y; }
-        if y > max_y { max_y = y; }
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
     }
 
-    let range_x = if (max_x - min_x).abs() < 1e-9 { 1.0f32 } else { max_x - min_x };
-    let range_y = if (max_y - min_y).abs() < 1e-9 { 1.0f32 } else { max_y - min_y };
+    let range_x = if (max_x - min_x).abs() < 1e-9 {
+        1.0f32
+    } else {
+        max_x - min_x
+    };
+    let range_y = if (max_y - min_y).abs() < 1e-9 {
+        1.0f32
+    } else {
+        max_y - min_y
+    };
 
     // 3. Grid mapping and Hilbert index calculations
     let grid_size = 1u32 << order;
@@ -293,7 +319,7 @@ pub fn sort_by_lensing(
     let mut hilbert_indices = Vec::new();
     for (i, fid) in valid_files.into_iter().enumerate() {
         let (raw_x, raw_y) = coords_2d[i];
-        
+
         let norm_x = ((raw_x - min_x) / range_x).clamp(0.0, 1.0);
         let norm_y = ((raw_y - min_y) / range_y).clamp(0.0, 1.0);
 
@@ -307,7 +333,8 @@ pub fn sort_by_lensing(
     // Sort by Hilbert index ascending
     hilbert_indices.sort_by_key(|&(_, h_idx)| h_idx);
 
-    let mut sorted_file_ids: Vec<String> = hilbert_indices.into_iter().map(|(fid, _)| fid).collect();
+    let mut sorted_file_ids: Vec<String> =
+        hilbert_indices.into_iter().map(|(fid, _)| fid).collect();
     sorted_file_ids.extend(missing_files);
 
     sorted_file_ids
@@ -338,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn test_sort_by_lensing() {
         let file_ids: Vec<String> = (0..10).map(|i| format!("file_{}.bin", i)).collect();
         let mut embeddings = HashMap::new();
@@ -352,7 +380,7 @@ mod tests {
 
         let sorted = sort_by_lensing(&file_ids, &embeddings, 8);
         assert_eq!(sorted.len(), 10);
-        
+
         // Either first 5 are clustered around 10.0 and last 5 around -10.0, or vice versa.
         // Let's verify they are contiguous.
         let first_cluster_member = &sorted[0];
