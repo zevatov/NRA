@@ -5,6 +5,7 @@ on:
     branches: [ main, dev ]
   pull_request:
     branches: [ main ]
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,16 +30,17 @@ jobs:
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
 
+    - name: Check whitespace errors
+      run: git diff --check
+
     - name: Check formatting
       run: cargo fmt --all -- --check
-      continue-on-error: true
 
     - name: Lint (Clippy)
       run: cargo clippy --workspace --exclude nra-python --all-targets -- -D warnings
-      continue-on-error: true
 
     - name: Run tests
-      run: cargo test --workspace --exclude nra-python
+      run: cargo test --workspace --exclude nra-python --all-targets
 
     - name: Build CLI (Release)
       run: cargo build --release -p nra-cli
@@ -61,7 +63,15 @@ jobs:
         sccache: 'true'
         manylinux: auto
 
-    - name: Verify wheel
+    - name: Verify wheel (smoke import)
       run: |
         pip install dist/*.whl
         python -c "import nra; print('✅ nra imported successfully')"
+
+    - name: Byte-compile Python sources
+      run: python3 -m compileall nra-python
+
+    - name: Run pytest on installed wheel
+      run: |
+        python3 -m pip install pytest
+        python3 -m pytest -q nra-python/tests

@@ -9,9 +9,11 @@
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 nra-python/.venv/
 build/
+dist/
 *.so
 *.pyd
 
@@ -45,5 +47,10 @@ docs/*.tex
 docs/*.html
 docs/*.log
 
-# Benchmark data
+# Benchmark data & local scratch artifacts
 .benchmark_data/
+bench/harvest/artifacts/*
+!bench/harvest/artifacts/.gitkeep
+.fonts*/
+test_theme*
+*.cast

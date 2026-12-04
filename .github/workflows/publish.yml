@@ -12,6 +12,9 @@ env:
   PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   linux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
@@ -95,8 +98,16 @@ jobs:
   release:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [linux, windows, macos, sdist]
+    needs: [ci, linux, windows, macos, sdist]
+    if: >-
+      always()
+      && needs.ci.result == 'success'
+      && needs.linux.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.macos.result == 'success'
+      && needs.sdist.result == 'success'
+      && vars.NRA_PUBLISH == 'true'
+      && startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
         with:
