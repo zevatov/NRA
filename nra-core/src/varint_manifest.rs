@@ -182,11 +182,9 @@ impl VarintManifest {
         let mut pos = 0;
 
         for _ in 0..max_records {
-            match deserialize_record(&self.varint_data, &mut pos) {
-                Ok(rec) => records.push(rec),
-                // Усечённый или битый varint — InvalidData вместо тихой обрезки
-                Err(e) => return Err(e),
-            }
+            // Усечённый или битый varint — InvalidData вместо тихой обрезки
+            let rec = deserialize_record(&self.varint_data, &mut pos)?;
+            records.push(rec);
         }
 
         if (records.len() as u32) != self.total_files && self.total_files != 0 {

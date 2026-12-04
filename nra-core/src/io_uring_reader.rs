@@ -5,9 +5,9 @@ use crate::async_reader::AsyncRandomAccess;
 use std::fs::File;
 use std::io;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "sqpoll"))]
 use std::os::unix::io::AsRawFd;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "sqpoll"))]
 use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", feature = "sqpoll"))]
@@ -28,6 +28,7 @@ pub struct IoUringReader {
     fallback_rio: Option<rio::Rio>,
 
     #[cfg(not(feature = "sqpoll"))]
+    #[allow(dead_code)]
     ring: rio::Rio,
 
     file: File,

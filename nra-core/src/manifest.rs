@@ -873,58 +873,54 @@ impl FlatManifest {
                 .unwrap();
             let string_offset = u32::from_le_bytes(string_offset_bytes);
 
-            if let Some(name) = Self::get_string_raw(buf, string_offset) {
-                match name.cmp(file_id) {
-                    std::cmp::Ordering::Equal => {
-                        let hash: [u8; 32] =
-                            buf[record_offset..record_offset + 32].try_into().unwrap();
-                        let block_offset = u64::from_le_bytes(
-                            buf[record_offset + 32..record_offset + 40]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let inner_offset = u32::from_le_bytes(
-                            buf[record_offset + 40..record_offset + 44]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let original_size = u32::from_le_bytes(
-                            buf[record_offset + 44..record_offset + 48]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let compressed_size = u32::from_le_bytes(
-                            buf[record_offset + 48..record_offset + 52]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let crc32 = u32::from_le_bytes(
-                            buf[record_offset + 52..record_offset + 56]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let flags = u32::from_le_bytes(
-                            buf[record_offset + 56..record_offset + 60]
-                                .try_into()
-                                .unwrap(),
-                        );
+            let name = Self::get_string_raw(buf, string_offset)?;
+            match name.cmp(file_id) {
+                std::cmp::Ordering::Equal => {
+                    let hash: [u8; 32] = buf[record_offset..record_offset + 32].try_into().unwrap();
+                    let block_offset = u64::from_le_bytes(
+                        buf[record_offset + 32..record_offset + 40]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let inner_offset = u32::from_le_bytes(
+                        buf[record_offset + 40..record_offset + 44]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let original_size = u32::from_le_bytes(
+                        buf[record_offset + 44..record_offset + 48]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let compressed_size = u32::from_le_bytes(
+                        buf[record_offset + 48..record_offset + 52]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let crc32 = u32::from_le_bytes(
+                        buf[record_offset + 52..record_offset + 56]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let flags = u32::from_le_bytes(
+                        buf[record_offset + 56..record_offset + 60]
+                            .try_into()
+                            .unwrap(),
+                    );
 
-                        return Some(FlatFileRecord {
-                            hash,
-                            block_offset,
-                            inner_offset,
-                            original_size,
-                            compressed_size,
-                            crc32,
-                            flags,
-                            string_offset,
-                        });
-                    }
-                    std::cmp::Ordering::Less => low = mid + 1,
-                    std::cmp::Ordering::Greater => high = mid,
+                    return Some(FlatFileRecord {
+                        hash,
+                        block_offset,
+                        inner_offset,
+                        original_size,
+                        compressed_size,
+                        crc32,
+                        flags,
+                        string_offset,
+                    });
                 }
-            } else {
-                return None;
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
             }
         }
         None
